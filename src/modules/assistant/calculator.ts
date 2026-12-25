@@ -151,3 +151,55 @@ export function calculate(args: z.infer<typeof calculateInput>) {
     ...(args.conversion ? { conversion: args.conversion, unit: args.conversion.to } : {}),
   };
 }
+
+/** A complete, context-free question only. Never extract a calculation from a longer
+ * instruction or resolve a quantity from the conversation. */
+export function standaloneCalculation(question: string): string | undefined {
+  if (question.length > 160) return undefined;
+  const text = question.trim().toLowerCase().replace(/\?$/, '').trim();
+  const arithmetic =
+    /^(?:what is|what's|how much is|calculate) ([0-9.]+) (plus|minus|times|divided by|[+*/x-]) ([0-9.]+)$/.exec(
+      text,
+    );
+  const conversion = /^how many ([a-z ]{1,25}?) (?:are |is )?in ([0-9.]+) ([a-z ]{1,25})$/.exec(
+    text,
+  );
+  if (!arithmetic && !conversion) return undefined;
+  const normalize = (unit: string) =>
+    unit
+      .replace(/^square (?:feet|foot)$/, 'sqft')
+      .replace(/^square met(?:er|re)s?$/, 'sqm')
+      .replace(/^(acre|hectare)s$/, '$1')
+      .replace(/^(?:feet|foot)$/, 'ft')
+      .replace(/^met(?:er|re)s?$/, 'm');
+  const operators: Record<string, string> = {
+    plus: '+',
+    minus: '-',
+    times: '*',
+    x: '*',
+    'divided by': '/',
+  };
+  const input = calculateInput.safeParse(
+    conversion
+      ? {
+          expression: conversion[2],
+          conversion: { from: normalize(conversion[3]!), to: normalize(conversion[1]!) },
+        }
+      : {
+          expression: [
+            arithmetic![1],
+            operators[arithmetic![2]!] ?? arithmetic![2],
+            arithmetic![3],
+          ].join(' '),
+        },
+  );
+  if (!input.success) return undefined;
+  try {
+    const { value, rounded } = calculate(input.data);
+    const left = conversion ? conversion[2] + ' ' + conversion[3] : input.data.expression;
+    return left + (rounded ? ' ≈ ' : ' = ') + value + (conversion ? ' ' + conversion[1] : '') + '.';
+  } catch (error) {
+    if (error instanceof GateRejection) return undefined;
+    throw error;
+  }
+}

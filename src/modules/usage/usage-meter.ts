@@ -73,29 +73,33 @@ export class UsageMeter {
       const operation: UsageOperation =
         url.pathname === '/v1/responses'
           ? 'responses'
-          : url.pathname === '/v1/audio/transcriptions'
-            ? 'transcription'
-            : (() => {
-                throw new Error('USAGE_OPERATION_NOT_SUPPORTED');
-              })();
+          : url.pathname === '/v1/decisions'
+            ? 'decisions'
+            : url.pathname === '/v1/audio/transcriptions'
+              ? 'transcription'
+              : (() => {
+                  throw new Error('USAGE_OPERATION_NOT_SUPPORTED');
+                })();
       const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
       signal?.throwIfAborted();
       const body =
         init?.body ??
         (input instanceof Request
-          ? operation === 'responses'
+          ? operation !== 'transcription'
             ? await input.clone().text()
             : await input.clone().formData()
           : undefined);
       let model: unknown,
         outputLimit: number | undefined,
         unsupportedPricing = false;
-      if (operation === 'responses' && typeof body === 'string') {
+      if (operation !== 'transcription' && typeof body === 'string') {
         const value = JSON.parse(body);
         model = value.model;
         // Profiles cover standard-tier token billing, not hosted tool fees or asynchronous streams.
         unsupportedPricing =
-          value.service_tier !== 'default' ||
+          (operation === 'responses'
+            ? value.service_tier !== 'default'
+            : model !== 'gpt-6-luna' || value.service_tier !== undefined) ||
           value.background === true ||
           value.stream === true ||
           (Array.isArray(value.tools) &&

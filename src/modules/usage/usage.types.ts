@@ -1,6 +1,6 @@
 /** Monetary accounting uses integer USD millionths. No prompt, media or credentials belong here. */
 export type UsagePurpose = 'production' | 'playground' | 'evaluation';
-export type UsageOperation = 'responses' | 'transcription';
+export type UsageOperation = 'responses' | 'decisions' | 'transcription';
 
 export interface UsageReservation {
   id: string;
@@ -114,7 +114,7 @@ export function normalizeReservation(value: UsageReservation): UsageReservation 
   if (value.subjectId !== undefined) reference(value.subjectId);
   if (value.priceVersion !== undefined) reference(value.priceVersion);
   if (value.attempt !== undefined) integer(value.attempt);
-  if (!['responses', 'transcription'].includes(value.operation))
+  if (!['responses', 'decisions', 'transcription'].includes(value.operation))
     throw new Error('INVALID_USAGE_OPERATION');
   if (typeof value.enforce !== 'boolean') throw new Error('INVALID_USAGE_ENFORCEMENT');
   if (value.reservedMicros !== null) integer(value.reservedMicros);

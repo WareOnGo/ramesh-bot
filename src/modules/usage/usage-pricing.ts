@@ -97,8 +97,9 @@ export function reserveUsage(
   // Compressed file size is not an upper bound on duration. No trusted duration limiter exists yet.
   if (operation === 'transcription' && price.durationMicrosPerSecond !== undefined) return null;
   if (operation === 'transcription' && price.audioInputMicrosPerMillion === undefined) return null;
-  const output = outputLimit ?? price.maxOutputTokens;
-  if (!count(output) || output < 1) return null;
+  // Decisions bills Luna input only, using the same cache rates.
+  const output = operation === 'decisions' ? 0 : (outputLimit ?? price.maxOutputTokens);
+  if (!count(output) || (operation !== 'decisions' && output < 1)) return null;
   return roundedMicros(
     BigInt(price.maxInputTokens) *
       BigInt(

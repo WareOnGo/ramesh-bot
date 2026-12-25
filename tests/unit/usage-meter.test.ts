@@ -718,3 +718,45 @@ test('observe mode records unpriced usage explicitly and off mode leaves fetch u
   assert.equal(summary.unpricedRequests, 1);
   assert.equal(summary.costComplete, false);
 });
+
+test('Decisions calls reserve Luna input only, charge reported tokens, and share the evaluation cap', async () => {
+  const events: UsageEvent[] = [];
+  const meter = new UsageMeter(new MemoryUsageLedger('crm-test', 'evaluation'), {
+    accountId: 'crm-test',
+    purpose: 'evaluation',
+    campaignId: 'crm-replies',
+    policy: {
+      mode: 'enforce',
+      limits: { campaignMicros: 300 },
+      prices: { version: 'test', models: { 'gpt-6-luna': price } },
+    },
+    observe: (event) => {
+      events.push(event);
+    },
+  });
+  let requests = 0;
+  const submit = meter.wrapFetch(async () => {
+    requests++;
+    return Response.json({
+      usage: { input_tokens: 10, output_tokens: 0, input_tokens_details: { cached_tokens: 4 } },
+    });
+  });
+  const classify = () =>
+    withUsageStage('crm_confirmation', () =>
+      submit('https://api.openai.com/v1/decisions', {
+        method: 'POST',
+        body: JSON.stringify({ model: 'gpt-6-luna', input: 'synthetic' }),
+      }),
+    );
+  await classify();
+  assert.equal(events[0]?.type, 'reserved');
+  if (events[0]?.type === 'reserved') {
+    assert.equal(events[0].reservation.operation, 'decisions');
+    assert.equal(events[0].reservation.stage, 'crm_confirmation');
+    assert.equal(events[0].reservation.reservedMicros, 300);
+  }
+  assert.equal(events[1]?.type, 'settled');
+  if (events[1]?.type === 'settled') assert.equal(events[1].settlement.actualMicros, 8);
+  await assert.rejects(classify(), /USAGE_BUDGET_EXCEEDED/);
+  assert.equal(requests, 1);
+});
