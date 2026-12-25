@@ -45,7 +45,7 @@ install -d -o wareongo-build -g wareongo-build -m 0700 /var/cache/wareongo-bot-b
 
 bootstrap_dir=$(mktemp -d /var/tmp/wareongo-bootstrap.XXXXXXXX)
 trap 'rm -rf "$bootstrap_dir"' EXIT
-curl --fail --silent --show-error --location --retry 5 "https://codeload.github.com/rs0125/ramesh-bot/tar.gz/$sha" -o "$bootstrap_dir/source.tar.gz"
+curl --fail --silent --show-error --location --retry 5 "https://codeload.github.com/WareOnGo/ramesh-bot/tar.gz/$sha" -o "$bootstrap_dir/source.tar.gz"
 tar --extract --gzip --no-same-owner --file="$bootstrap_dir/source.tar.gz" --directory="$bootstrap_dir"
 source_dir="$bootstrap_dir/ramesh-bot-$sha"
 # Ubuntu's minimal repositories do not ship AWS CLI v2. Verify AWS's official installer.
@@ -64,7 +64,7 @@ install -o root -g root -m 0644 "$source_dir"/deploy/{ec2-release,release-core,s
 install -o root -g root -m 0644 "$source_dir/deploy/ec2/backup.ts" /usr/local/lib/wareongo-bot-deploy/ec2/
 install -o root -g root -m 0755 "$source_dir/deploy/ec2/wareongo-bot-deploy" /usr/local/sbin/wareongo-bot-deploy
 install -o root -g root -m 0644 "$source_dir"/deploy/ec2/wareongo-bot*.service "$source_dir/deploy/ec2/wareongo-bot-backup.timer" /etc/systemd/system/
-printf '%s\n' '{"repository":"git@github.com:rs0125/ramesh-bot.git"}' > /etc/wareongo-sales-bot/deploy.json
+printf '%s\n' '{"repository":"git@github.com:WareOnGo/ramesh-bot.git"}' > /etc/wareongo-sales-bot/deploy.json
 printf 'AWS_REGION=%s\nBACKUP_BUCKET=%s\n' "$region" "$bucket" > /etc/wareongo-sales-bot/backup.env
 
 # Preserve secrets on retries/replacements. No values are printed or put in user data.

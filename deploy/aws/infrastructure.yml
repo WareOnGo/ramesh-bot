@@ -20,7 +20,8 @@ Parameters:
     AllowedValues: [t3.micro, t3.small]
   GitHubSubject:
     Type: String
-    AllowedPattern: '^repo:rs0125(@[0-9]+)?/ramesh-bot(@[0-9]+)?:environment:production$'
+    AllowedValues:
+      - 'repo:WareOnGo@226572660/ramesh-bot@1398533794:environment:production'
     Description: Exact subject returned by the repository OIDC settings API, plus production environment
   EnablePublicHttps:
     Type: String
@@ -184,6 +185,8 @@ Resources:
           Value: wareongo
         - Key: Service
           Value: ramesh-bot
+      # Keep this one-time bootstrap unchanged on the live host. Update the owner URL
+      # alongside BootstrapCommit when deliberately reprovisioning the instance.
       UserData:
         Fn::Base64: !Sub |
           #!/bin/bash
