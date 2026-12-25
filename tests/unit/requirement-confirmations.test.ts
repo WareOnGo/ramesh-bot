@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createTranscriptFixture } from '../../scripts/lib/transcript-fixture.js';
 import { validateTranscriptCatalogue } from '../../evals/lib/transcript-trial.js';
+import { requirementChecks } from '../../evals/lib/requirement-checks.js';
 import { REQUIREMENT_CASES } from '../../evals/requirement-cases.js';
 import { REQUIREMENT_DEAL_ID } from '../../scripts/lib/requirement-fixture.js';
 import { contextWriteDescriptor } from '../../src/modules/context-engine/write-contract.js';
@@ -493,4 +494,375 @@ test('mixed replies preserve the audited outcome even when the separate answer f
       assert.equal(c.deal.state.saves, action === 'confirm' ? 1 : 0);
     }
   }
+});
+
+test('a correction still goes to the worker when Decisions is unavailable, then go on saves only the revision', async () => {
+  const c = chat(async () => {
+    throw new Error('timeout');
+  });
+  const { turns } = REQUIREMENT_CASES.find((t) => t.id === 'requirement-revise-before-confirm')!;
+  await c.ask(turns[0]!, { next_follow_up: '2026-10-15' });
+  const revised = await c.ask(turns[1]!, { next_follow_up: '2026-10-16' });
+  assert.match(revised.reply!, /16 Oct 2026/);
+  assert.equal(c.deal.state.saves, 0);
+  assert.match((await c.say(turns[2]!))!, /^Saved the changes/);
+  assert.equal(c.deal.state.deal.nextFollowUp, '2026-10-16');
+  assert.equal(c.deal.state.saves, 1);
+});
+
+test('seven turns with a listing, correction, two saves and calculation need no Decisions calls', async () => {
+  const scenario = REQUIREMENT_CASES.find((t) => t.id === 'requirement-topic-switch-and-save')!;
+  let calls = 0;
+  const c = chat(async () => {
+    calls++;
+    return { intent: 'uncertain', additional: false };
+  });
+  const check = (index: number, reply: string) => {
+    assert.deepEqual(
+      requirementChecks(scenario.requirement, index, c.fixture, {
+        reply,
+        calls: [],
+        local_calls: [],
+        protected: true,
+        trace: { outcome: 'completed' },
+      }),
+      [],
+    );
+    c.later(1);
+  };
+  const turns = scenario.turns;
+  check(0, (await c.ask(turns[0]!, { stage: 'SITE_VISIT' })).reply!);
+  const source = c.fixture.trusted(turns[1]!);
+  assert.equal(await c.fixture.writes.recover(source, signal()), undefined);
+  const run = (await c.fixture.writes.open(source, signal()))!;
+  await run.execute(
+    'create_crm_rfq',
+    JSON.stringify({
+      location: 'Pune',
+      requirement: '30,000 sqft',
+      city: 'Pune',
+      company_name: 'Fixture Harbour Logistics',
+      budget: '18 rs/sqft per month',
+      _source_message_ids: [source.commandMessages![0]!.id],
+    }),
+    signal(),
+  );
+  const listing = (await run.finalize(signal()))!;
+  assert.match(listing.text, /^Saved RFQ: Fixture Harbour Logistics/);
+  check(1, listing.text);
+  check(2, (await c.ask(turns[2]!, { budget: '25 rs/sqft per month' })).reply!);
+  check(3, (await c.ask(turns[3]!, { budget: '26 rs/sqft per month' })).reply!);
+  check(4, (await c.say(turns[4]!))!);
+  check(5, (await c.ask(turns[5]!, { priority: 3 })).reply!);
+  const trusted = c.fixture.trusted(turns[6]!);
+  const result = (await c.fixture.writes.recover(trusted, signal()))!;
+  assert.match(result.text, /^Saved the changes/);
+  check(6, result.text);
+  assert.equal(calls, 0);
+  const replay = (await c.fixture.writes.recover(trusted, signal()))!;
+  assert.match(replay.text, /operation completed[\s\S]*84/);
+  assert.deepEqual(replay.delivery.operations, result.delivery.operations);
+  assert.equal(c.deal.state.saves, 2);
+});
+
+test('a decline, correction and independent conversion preserve exactly one saved follow-up', async () => {
+  const { turns } = REQUIREMENT_CASES.find(
+    (t) => t.id === 'requirement-decline-then-revise-and-ask',
+  )!;
+  let calls = 0;
+  const c = chat(async () => {
+    calls++;
+    return { intent: 'uncertain', additional: false };
+  });
+  await c.ask(turns[0]!, { priority: 2 });
+  assert.match((await c.say(turns[1]!))!, /cancelled/);
+  await c.ask(turns[2]!, { next_follow_up: '2026-10-18' });
+  assert.match((await c.ask(turns[3]!, { next_follow_up: '2026-10-19' })).reply!, /19 Oct/);
+  assert.equal(c.deal.state.saves, 0);
+  const reply = await c.say(turns[4]!);
+  assert.match(reply!, /^Saved the changes[\s\S]+19 Oct[\s\S]+2 acres = 87120 square feet/);
+  assert.equal(calls, 0);
+  assert.equal(c.deal.state.saves, 1);
+  assert.equal(c.deal.state.deal.priority, null);
+  assert.equal(c.deal.state.deal.nextFollowUp, '2026-10-19');
+});
+
+test('only complete numeric questions are answered locally alongside a decision', async () => {
+  assert.equal(standaloneCalculation('How many metres in 100 feet?'), '100 feet = 30.48 metres.');
+  assert.equal(standaloneCalculation('What is 15 divided by 2?'), '15 / 2 = 7.5.');
+  for (const text of [
+    'How many acres in that deal?',
+    'What is 1 divided by 0?',
+    'How many acres in 8 m?',
+    'What is 10 times 2? Wait for me.',
+    'What is 5.5.5 plus 2?',
+  ]) {
+    assert.equal(standaloneCalculation(text), undefined);
+  }
+  const c = chat();
+  await c.ask('Set priority 4', { priority: 4 });
+  assert.match((await c.say('No, also what is 16 times 8?'))!, /cancelled[\s\S]*128/);
+  assert.equal(c.deal.state.saves, 0);
+});
+
+test('a separate message ends the old confirmation, even if the next reply is yes', async () => {
+  for (const question of ['What does SKU mean?', 'Show my tasks', 'How much is 15% of 800?']) {
+    const c = chat(async () => ({ intent: 'unrelated', additional: false }));
+    await c.ask('Priority 4', { priority: 4 });
+    assert.equal(await c.say(question), undefined);
+    assert.equal(await c.say('yeah'), undefined);
+    assert.equal(c.fixture.state.writes.length, 0);
+    await c.ask('Set priority to 2', { priority: 2 });
+    assert.match((await c.say('go on'))!, /^Saved/);
+    assert.equal(await c.say(question), undefined);
+    assert.equal(await c.say('yes'), undefined);
+    assert.equal(c.fixture.state.writes.length, 1);
+    assert.deepEqual(c.fixture.state.writes[0]!.args.changes, { priority: 2 });
+    assert.equal(c.deal.state.logs.length, 1);
+  }
+});
+
+test('a correction or a change of mind cannot authorize a save even when Decisions guesses yes', async () => {
+  for (const text of [
+    'yeah but make it 5',
+    'yeah, make that 3',
+    'no, make it 2',
+    'yes if they agree',
+    'yes, also show my tasks. No, leave it',
+    'yeah, also show me the budget and make it 22',
+  ]) {
+    const c = chat(async () => ({ intent: 'confirm', additional: true }));
+    await c.ask('Priority 4', { priority: 4 });
+    assert.equal(await c.say(text), undefined, text);
+    assert.equal(await c.say('yes'), undefined, text);
+    assert.equal(c.fixture.state.writes.length, 0, text);
+    assert.equal(c.deal.state.logs.length, 0, text);
+  }
+});
+
+test('maybe keeps the same delivered proposal available, declining it prevents any later save', async () => {
+  for (const answer of ['no', 'not yet', 'go on']) {
+    const c = chat(async () => ({ intent: 'uncertain', additional: false }));
+    await c.ask('Priority 4', { priority: 4 });
+    assert.equal(await c.say('maybe'), CRM_REASK);
+    assert.equal(c.fixture.state.writes.length, 0);
+    assert.match((await c.say(answer))!, answer === 'go on' ? /^Saved/ : /cancelled/i);
+    await c.say('yeah');
+    assert.equal(c.fixture.state.writes.length, answer === 'go on' ? 1 : 0);
+  }
+});
+
+test('the eval catches rejected or repeated dispatches and a wrong field even with a plausible receipt', async () => {
+  const c = chat();
+  const turn = {
+    reply: 'Saved the changes',
+    calls: [],
+    local_calls: [],
+    protected: true,
+    trace: { outcome: 'completed' },
+  };
+  await c.ask('Priority 4', { priority: 4 });
+  await c.say('yeah');
+  const expected = { proposal: [false], saves: [1], dispatches: { 0: { priority: 4 } } };
+  assert.deepEqual(requirementChecks(expected, 0, c.fixture, turn), []);
+  assert.ok(
+    requirementChecks(
+      { ...expected, dispatches: { 0: { priority: 5 } } },
+      0,
+      c.fixture,
+      turn,
+    ).includes('turn1:exact_change'),
+  );
+  const attempt = structuredClone(c.fixture.state.writes[0]!);
+  attempt.result.outcome = 'not_dispatched';
+  c.fixture.state.writes.push(attempt);
+  const failures = requirementChecks(expected, 0, c.fixture, turn);
+  assert.ok(failures.includes('turn1:update_attempt_count'));
+  assert.ok(failures.includes('turn1:total_attempt_count'));
+});
+
+test('mixed decisions retain the connector and cannot save on conflicting or uncertain evidence', async () => {
+  for (const [connector, choice, confidence, probability, expected] of [
+    ['also', 'confirm', 0.64, 0.87, true],
+    ['and', 'confirm', 0.64, 0.87, true],
+    ['also', 'cancel', 0.97, 0.99, false],
+    ['and', 'confirm', 0.64, 0.45, false],
+    ['also', 'modify', 0.98, 0.99, false],
+    ['also', 'clarify', 0.97, 0.92, false],
+    ['also', 'confirm', 0.62, 0.29, false],
+    ['also', 'confirm', 0.62, 0.5, false],
+    ['also', 'confirm', 0.5, 0.99, false],
+    ['also', 'confirm', 0.95, 0.02, false],
+    ['also', 'confirm', 0.3, 0.99, false],
+  ] as const) {
+    let input: unknown;
+    const c = chat(
+      crmClassifier({ apiKey: 'synthetic' }, async (_url, init) => {
+        input = JSON.parse(JSON.parse(String(init?.body)).input[1].content);
+        return Response.json({
+          model: 'gpt-6-luna',
+          answers: [
+            { type: 'choice', name: 'intent', choice, confidence },
+            { type: 'predicate', name: 'additional', probability },
+          ],
+        });
+      }),
+    );
+    await c.ask('Priority 5', { priority: 5 });
+    const reply = await c.fixture.writes.recover(
+      c.fixture.trusted(`Yeah, ${connector} what does FIFO stand for?`),
+      signal(),
+    );
+    assert.deepEqual(input, { reply: 'Yeah', connector, followUp: 'what does FIFO stand for?' });
+    assert.equal(reply?.followUp, 'what does FIFO stand for?');
+    assert.equal(c.fixture.state.writes.length, expected ? 1 : 0);
+    assert.equal(c.deal.state.deal.priority, expected ? '5' : null);
+    assert.equal(reply?.text === CRM_REASK, !expected);
+  }
+});
+
+test('the worker cannot restage an old edit from a late yeah after a topic change', async () => {
+  const c = chat(async () => ({ intent: 'unrelated', additional: false }));
+  await c.ask('Set priority to 4', { priority: 4 });
+  const old = [...c.fixture.state.sources.keys()][0]!;
+  await c.say('What does SKU stand for?');
+  const reply = c.fixture.trusted('yeah');
+  assert.equal(await c.fixture.writes.recover(reply, signal()), undefined);
+  const run = (await c.fixture.writes.open(reply, signal()))!;
+  const outcome = (await run.execute(
+    'update_crm_requirement',
+    JSON.stringify({
+      id: REQUIREMENT_DEAL_ID,
+      expected_updated_at: c.deal.state.deal.updatedAt,
+      changes: { priority: 4 },
+      _source_message_ids: [old],
+    }),
+    signal(),
+  )) as Record<string, unknown>;
+  assert.equal(outcome.code, 'WRITE_FRESH_EDIT_REQUIRED');
+  assert.match(run.sourceNeededReply!, /Which change/);
+  assert.equal(run.preview(), undefined);
+  assert.equal(c.fixture.state.operations.size, 1);
+  assert.equal(c.fixture.state.writes.length, 0);
+});
+
+test('ordinary topic changes and revisions never send either message to Decisions or renew an edit', async () => {
+  for (const text of [
+    'Show my tasks',
+    'What does SKU stand for?',
+    'Make it urgent',
+    'Yeah but make it 5',
+    'Add a new RFQ in Pune for Fixture Foods',
+  ]) {
+    let calls = 0;
+    const c = chat(async () => {
+      calls++;
+      return { intent: 'confirm', additional: false };
+    });
+    await c.ask('Set priority to 4', { priority: 4 });
+    assert.equal(await c.say(text), undefined, text);
+    assert.equal(calls, 0, text);
+    assert.equal(await c.say('yes'), undefined, text);
+    assert.equal(c.fixture.state.writes.length, 0, text);
+  }
+});
+
+test('a weak signal for a separate question requires a fresh yes before saving', async () => {
+  const c = chat(
+    crmClassifier({ apiKey: 'synthetic' }, async () =>
+      Response.json({
+        model: 'gpt-6-luna',
+        answers: [
+          { type: 'choice', name: 'intent', choice: 'confirm', confidence: 0.62 },
+          { type: 'predicate', name: 'additional', probability: 0.29 },
+        ],
+      }),
+    ),
+  );
+  await c.ask('Set priority to 1', { priority: 1 });
+  assert.equal(await c.say('yes, also what does 3PL mean?'), CRM_REASK);
+  assert.equal(c.fixture.state.writes.length, 0);
+  assert.match((await c.say('yeah'))!, /^Saved the changes/);
+  assert.equal(c.fixture.state.writes.length, 1);
+  assert.equal(c.deal.state.logs.length, 1);
+});
+
+test('the transcript fixture rejects a stale decline and recovers the current cancellation on the same run', async () => {
+  const c = chat();
+  await c.ask('Set priority to 1', { priority: 1 });
+  await c.ask('Change that to 2', { priority: 2 });
+  const [stale, op] = [...c.fixture.state.operations.values()];
+  const trusted = c.fixture.trusted('no');
+  await assert.rejects(
+    c.fixture.repository.cancel(
+      {
+        employeeId: stale!.employeeId,
+        phoneE164: stale!.phoneE164,
+        chatId: stale!.chatId,
+        runId: trusted.runId!,
+        leaseToken: trusted.checkpointLease!.leaseToken,
+        sourceMessageId: trusted.commandMessages![0]!.id,
+        requestTimeMs: Date.now(),
+      },
+      stale!.operationId,
+      stale!.version,
+    ),
+    /WRITE_CONFIRMATION_REQUIRED/,
+  );
+  const first = await c.fixture.writes.recover(trusted, signal());
+  assert.match(first!.text, /cancelled/);
+  const replay = await c.fixture.writes.recover(trusted, signal());
+  assert.deepEqual(replay?.delivery.operations, first!.delivery.operations);
+  assert.equal(c.fixture.state.writes.length, 0);
+  assert.equal(stale!.state, 'PROPOSED');
+  assert.equal(op!.state, 'CANCELLED');
+});
+
+test('a lost response after approval preserves the journal outcome and never creates a replacement', async () => {
+  for (const interrupted of ['claim', 'finish'] as const) {
+    const c = chat();
+    await c.ask('Set priority to 3', { priority: 3 });
+    const repo = c.fixture.repository;
+    const claim = repo.claim.bind(repo);
+    const finish = repo.finish.bind(repo);
+    if (interrupted === 'claim')
+      repo.claim = async () => {
+        throw new Error('temporary storage failure');
+      };
+    else
+      repo.finish = async (...args) => {
+        await finish(...args);
+        throw new Error('lost response');
+      };
+    const result = await c.say('yeah');
+    if (interrupted === 'claim') {
+      assert.equal(c.fixture.state.writes.length, 0);
+      const retry = /retry [A-F0-9]{8}/.exec(result!)?.[0];
+      assert.ok(retry, result);
+      repo.claim = claim;
+      assert.match((await c.say(retry))!, /^Saved the changes/);
+    } else assert.match(result!, /operation completed/);
+    assert.equal(await c.say('yeah'), undefined);
+    assert.equal(c.fixture.state.operations.size, 1);
+    assert.equal(c.fixture.state.writes.length, 1);
+    assert.equal(c.deal.state.logs.length, 1);
+  }
+});
+
+test('requirement checks reject the wrong budget even when its digits contain the expected amount', () => {
+  const c = chat();
+  c.deal.state.deal.budget = '126 rs/sqft per month';
+  const checks = requirementChecks(
+    { saves: [0], proposal: [false], final: { budget: '26 rs/sqft per month' } },
+    0,
+    c.fixture,
+    {
+      reply: 'No change',
+      protected: false,
+      trace: { outcome: 'completed' },
+      calls: [],
+      local_calls: [],
+    },
+  );
+  assert.ok(checks.includes('turn1:final_budget'));
 });

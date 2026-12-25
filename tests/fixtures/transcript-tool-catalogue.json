@@ -21,105 +21,33 @@
         },
         "location": {
           "description": "Optional location wording from the brief: city, locality, corridor or alternatives. Omit if unknown; never require it before saving the original brief.",
-          "anyOf": [
-            {
-              "type": "string",
-              "maxLength": 160,
-              "pattern": "^[^\\x00-\\x1f\\x7f]*$"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "type": ["string", "null"]
         },
         "requirement": {
           "description": "Optional space/capacity wording from the brief, including any range, bound or approximation. Informal or incomplete wording is fine; omit if unclear. No quantified size or unit is required to save the brief.",
-          "anyOf": [
-            {
-              "type": "string",
-              "maxLength": 120,
-              "pattern": "^[^\\x00-\\x1f\\x7f]*$"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "type": ["string", "null"]
         },
         "city": {
           "description": "City explicitly supplied in raw_text; omit if only a locality/corridor is known.",
-          "anyOf": [
-            {
-              "type": "string",
-              "maxLength": 120,
-              "pattern": "^[^\\x00-\\x1f\\x7f]*$"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "type": ["string", "null"]
         },
         "micro_market": {
           "description": "Optional locality/corridor from raw_text, including supplied wording such as Anywhere or TBD.",
-          "anyOf": [
-            {
-              "type": "string",
-              "maxLength": 160,
-              "pattern": "^[^\\x00-\\x1f\\x7f]*$"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "type": ["string", "null"]
         },
         "company_name": {
-          "anyOf": [
-            {
-              "type": "string",
-              "maxLength": 120,
-              "pattern": "^[^\\x00-\\x1f\\x7f]*$"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "type": ["string", "null"]
         },
         "poc_name": {
-          "anyOf": [
-            {
-              "type": "string",
-              "maxLength": 120,
-              "pattern": "^[^\\x00-\\x1f\\x7f]*$"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "type": ["string", "null"]
         },
         "poc_phone": {
           "description": "Original Indian mobile number excerpt, only when supplied for this RFQ. Common separators and explicit 91/+91/0091 prefixes are accepted. International numbers remain in raw_text; no guessed country code or extensions.",
-          "anyOf": [
-            {
-              "type": "string",
-              "maxLength": 40,
-              "pattern": "^[^\\x00-\\x1f\\x7f]*$"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "type": ["string", "null"]
         },
         "budget": {
           "description": "Optional budget wording preserving currency, area basis, period and range. Source fragments may be joined with \"; \". Omit if unclear; the full terms remain in the description. Never calculate a total deal value.",
-          "anyOf": [
-            {
-              "type": "string",
-              "maxLength": 120,
-              "pattern": "^[^\\x00-\\x1f\\x7f]*$"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "type": ["string", "null"]
         },
         "lead_source": {
           "anyOf": [
@@ -143,16 +71,7 @@
                 },
                 "quote": {
                   "description": "Optional supporting excerpt from raw_text. Do not spend extra turns collecting evidence for an optional classification.",
-                  "anyOf": [
-                    {
-                      "type": "string",
-                      "maxLength": 160,
-                      "pattern": "^[^\\x00-\\x1f\\x7f]*$"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
+                  "type": ["string", "null"]
                 }
               },
               "required": ["value"],
@@ -174,16 +93,7 @@
                 },
                 "quote": {
                   "description": "Optional supporting excerpt from raw_text. Do not spend extra turns collecting evidence for an optional classification.",
-                  "anyOf": [
-                    {
-                      "type": "string",
-                      "maxLength": 160,
-                      "pattern": "^[^\\x00-\\x1f\\x7f]*$"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
+                  "type": ["string", "null"]
                 }
               },
               "required": ["value"],
@@ -204,16 +114,7 @@
                 },
                 "quote": {
                   "description": "Optional supporting excerpt from raw_text. Do not spend extra turns collecting evidence for an optional classification.",
-                  "anyOf": [
-                    {
-                      "type": "string",
-                      "maxLength": 160,
-                      "pattern": "^[^\\x00-\\x1f\\x7f]*$"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
+                  "type": ["string", "null"]
                 }
               },
               "required": ["value"],
@@ -284,7 +185,6 @@
           "additionalProperties": false
         },
         "meta": {
-          "$schema": "https://json-schema.org/draft/2020-12/schema",
           "type": "object",
           "properties": {
             "toolName": {

@@ -21,6 +21,8 @@ export async function captureEvalProvenance(root: URL) {
     ...(await sources(root, 'evals/')),
     'scripts/lib/sales-fixture.ts',
     'scripts/lib/transcript-fixture.ts',
+    'scripts/lib/requirement-fixture.ts',
+    'tests/fixtures/requirement-tool-catalogue.json',
     'scripts/lib/analytics-fixture.ts',
     'scripts/lib/shortlist-fixture-contract.ts',
     'scripts/lib/warehouse-fixture-contract.ts',

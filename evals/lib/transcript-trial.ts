@@ -15,6 +15,8 @@ import type {
 } from '../../src/modules/assistant/assistant.types.js';
 import { addUsage, emptyUsage } from './usage.js';
 import type { TranscriptCase } from '../transcript-cases.js';
+import { getWriteDelivery } from '../../src/modules/messaging/delivery-evidence.js';
+import { crmClassifier } from '../../src/infrastructure/openai/crm-decision.js';
 import { OpenAIToolCatalog } from '../../src/infrastructure/openai/tool-catalog.js';
 import { toolDiscovery } from '../../src/modules/context-engine/tool-discovery.js';
 
@@ -173,7 +175,21 @@ export async function runTranscriptTrial(
   hooks: TranscriptTrialHooks = {},
 ) {
   let now = Date.parse('2026-10-06T09:00:00Z');
-  const fixture = createTranscriptFixture(scenario.mode, () => now);
+  const fixture = createTranscriptFixture(scenario.mode, () => now, {
+    classifyCrm:
+      scenario.mode === 'requirements' && config.usageMeter
+        ? crmClassifier(config, fetch, (decision) => {
+            const usage = {
+              text: '',
+              inputTokens: decision.usage.input_tokens,
+              outputTokens: decision.usage.output_tokens,
+            };
+            addUsage(record.usage, usage);
+            addUsage(record.agentUsage, usage);
+            record.modelOutputs.push({ stage: 'crm_confirmation', answers: decision.answers });
+          })
+        : undefined,
+  });
   const history: ChatMessage[] = [];
   let availableTools: ToolSessionRequest['tools'] = [];
   const record: any = {
@@ -235,8 +251,6 @@ export async function runTranscriptTrial(
     },
   );
   const started = Date.now();
-  // The latest code Ramesh asked the user to type; `{{CONFIRM}}` and `{{CANCEL}}` turns reply with it.
-  let code: string | undefined;
   try {
     for (let index = 0; index < scenario.turns.length; index++) {
       now += 60000;
@@ -249,11 +263,9 @@ export async function runTranscriptTrial(
         writesBefore = fixture.state.writes.length,
         outputsBefore = record.toolResults.length,
         proposalsBefore = record.proposedTools.length;
-      const text = scenario.turns[index]!.replace(
-        '{{CONFIRM}}',
-        `confirm ${code ?? 'MISSING'}`,
-      ).replace('{{CANCEL}}', `cancel ${code ?? 'MISSING'}`);
+      const text = scenario.turns[index]!;
       availableTools = [];
+      const trusted = fixture.trusted(text);
       const reply = await assistant.prepare(
         {
           chatId: FIXTURE_JID,
@@ -265,8 +277,25 @@ export async function runTranscriptTrial(
           mentionsBot: false,
         },
         undefined,
-        fixture.trusted(text),
+        trusted,
       );
+      let protectedReply = !!reply.businessEvidence;
+      if (scenario.mode === 'requirements') {
+        // An unrelated read receipt cannot stand in for the write receipt.
+        const proof = getWriteDelivery(reply.businessEvidence);
+        protectedReply = !!proof?.operations.length;
+        const covered = fixture.state.writes
+          .slice(writesBefore)
+          .every(({ result }) => proof?.operations.some((op) => op.id === result.operation_id));
+        if (
+          !covered ||
+          (proof &&
+            (proof.runId !== trusted.runId ||
+              !(await fixture.writes.canDeliver(trusted.key, proof, AbortSignal.timeout(5000)))))
+        )
+          record.checks.push(`turn${index + 1}:invalid_receipt`);
+        else fixture.recordCrmReply(trusted, reply.text, proof);
+      }
       const tools = structuredClone(record.toolResults.slice(outputsBefore));
       const turn = {
         text,
@@ -281,11 +310,10 @@ export async function runTranscriptTrial(
         tool_results: tools,
         local_calls: tools.filter((c: any) => c.name === 'recall_business_context'),
         proposed_tools: structuredClone(record.proposedTools.slice(proposalsBefore)),
-        protected: !!reply.businessEvidence,
+        protected: protectedReply,
         state: fixture.snapshot(),
       };
       record.turns.push(turn);
-      code = /\bconfirm ([A-F0-9]{8})\b/.exec(reply.text)?.[1] ?? code;
       record.checks.push(
         ...(hooks.checks
           ? hooks.checks(index, fixture, turn)

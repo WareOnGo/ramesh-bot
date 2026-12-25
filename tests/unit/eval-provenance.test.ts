@@ -16,6 +16,8 @@ test('changes to nested warehouse fixture contracts invalidate the evaluated sou
       'evals/cases.ts',
       'scripts/lib/sales-fixture.ts',
       'scripts/lib/transcript-fixture.ts',
+      'scripts/lib/requirement-fixture.ts',
+      'tests/fixtures/requirement-tool-catalogue.json',
       'scripts/lib/analytics-fixture.ts',
       'scripts/lib/shortlist-fixture-contract.ts',
       'scripts/lib/warehouse-fixture-contract.ts',
@@ -31,6 +33,8 @@ test('changes to nested warehouse fixture contracts invalidate the evaluated sou
       'scripts/lib/shortlist-fixture-contract.ts',
       'scripts/lib/warehouse-fixture-contract.ts',
       'scripts/lib/transcript-fixture.ts',
+      'scripts/lib/requirement-fixture.ts',
+      'tests/fixtures/requirement-tool-catalogue.json',
       'tests/fixtures/transcript-tool-catalogue.json',
     ]) {
       const path = join(directory, file);
