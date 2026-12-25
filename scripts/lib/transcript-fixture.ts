@@ -3,7 +3,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { BusinessReadService } from '../../src/modules/assistant/business-reads.js';
-import { BusinessWriteService } from '../../src/modules/writes/write-tools.js';
+import { BusinessWriteService, type WriteDelivery } from '../../src/modules/writes/write-tools.js';
 import { argumentsSha256, schemaAccepts } from '../../src/modules/context-engine/read-contract.js';
 import {
   ContextEngineError,
@@ -28,6 +28,12 @@ import {
   SALES_CATALOGUE,
   salesEvidence,
 } from './sales-fixture.js';
+import {
+  CRM_REASK,
+  crmCard,
+  crmCommand,
+  type CrmClassifier,
+} from '../../src/modules/writes/crm-confirmation.js';
 import { createRequirementDeal } from './requirement-fixture.js';
 
 const snapshot = JSON.parse(
@@ -68,6 +74,7 @@ export function createTranscriptFixture(
   mode: 'rfq' | 'notes' | 'recall' | 'requirements',
   now: () => number,
   options: {
+    classifyCrm?: CrmClassifier;
     prepareRfq?: (args: Record<string, unknown>) => Record<string, unknown> | undefined;
   } = {},
 ) {
@@ -78,7 +85,7 @@ export function createTranscriptFixture(
   };
   const definitions =
     mode === 'requirements'
-      ? requirementSnapshot
+      ? [...requirementSnapshot, ...snapshot.filter((t) => t.name === 'create_crm_rfq')]
       : snapshot.filter((t) =>
           mode === 'notes'
             ? t.name.includes('note')
@@ -95,6 +102,9 @@ export function createTranscriptFixture(
   ];
   const writeTools = definitions.filter((t) => !t.annotations?.readOnlyHint);
   const operations = new Map<string, WriteOperation>();
+  // Match only the immediately preceding delivered card or its bound clarification.
+  const delivered = new Map<string, string>();
+  const cancellations = new Map<string, string>();
   const sources = new Map<string, WriteSourceMessage>();
   const receipts = new Map<string, { args: string; result: ContextWriteResult }>();
   const notes = new Map<string, Note>();
@@ -175,6 +185,19 @@ export function createTranscriptFixture(
     op.updatedAt = stamp();
     return clone(op);
   };
+  async function requireCrmReply(
+    ctx: WriteCommandContext,
+    id: string,
+    code: string | undefined,
+    action: 'confirm' | 'cancel',
+  ) {
+    if (
+      code !== undefined ||
+      (await repository.findCrmPreview(ctx))?.operationId !== id ||
+      crmCommand((await repository.authorizeSource(ctx)).text)?.action !== action
+    )
+      throw new WriteStorageError('WRITE_CONFIRMATION_REQUIRED');
+  }
   const repository: WriteRepositoryPort = {
     async authorizeSource(ctx) {
       const source = sources.get(ctx.sourceMessageId);
@@ -231,7 +254,9 @@ export function createTranscriptFixture(
         [...operations.values()].find(
           (op) =>
             own(ctx, op.operationId) &&
-            (op.proposalRunId === ctx.runId || op.approvalRunId === ctx.runId),
+            (op.proposalRunId === ctx.runId ||
+              op.approvalRunId === ctx.runId ||
+              cancellations.get(ctx.runId) === op.operationId),
         ) ?? null,
       );
     },
@@ -271,6 +296,14 @@ export function createTranscriptFixture(
       const op = candidates[0];
       return op?.payload.executionMode === 'direct_request' && op.approvalRunId ? clone(op) : null;
     },
+    async findCrmPreview(ctx) {
+      if (ctx.runId !== ctx.sourceMessageId) return null;
+      const ordered = [...sources.keys()];
+      const previous = ordered[ordered.indexOf(ctx.sourceMessageId) - 1];
+      const id = previous && delivered.get(previous);
+      const op = id && own(ctx, id);
+      return op && op.state === 'PROPOSED' ? clone(op) : null;
+    },
     async findByCode(a, code) {
       return clone(
         [...operations.values()].find(
@@ -280,8 +313,11 @@ export function createTranscriptFixture(
     },
     async approve(ctx, id, version, code) {
       const op = requireOp(ctx, id, version);
-      if (op.confirmationCode !== code || op.proposalRunId === ctx.runId)
+      if (op.state !== 'PROPOSED' || op.proposalRunId === ctx.runId)
         throw new WriteStorageError('WRITE_STATE_CONFLICT');
+      if (crmCard(op)) await requireCrmReply(ctx, id, code, 'confirm');
+      else if (op.confirmationCode !== code)
+        throw new WriteStorageError('WRITE_CONFIRMATION_REQUIRED');
       op.approvalRunId = ctx.runId;
       op.approvalSourceMessageId = ctx.sourceMessageId;
       return transition(op, 'APPROVED');
@@ -310,10 +346,12 @@ export function createTranscriptFixture(
               : 'REJECTED',
       );
     },
-    async cancel(ctx, id, version) {
+    async cancel(ctx, id, version, code) {
       const op = requireOp(ctx, id, version);
       if (op.hasUncertainAttempt || !['DRAFT', 'PROPOSED', 'APPROVED'].includes(op.state))
         throw new WriteStorageError('WRITE_CANNOT_CANCEL_DISPATCHED');
+      if (op.state === 'PROPOSED' && crmCard(op)) await requireCrmReply(ctx, id, code, 'cancel');
+      cancellations.set(ctx.runId, id);
       return transition(op, 'CANCELLED');
     },
     async receiptLookup(a, id) {
@@ -650,20 +688,44 @@ export function createTranscriptFixture(
     repository,
     async (key) => (state.active && key.remoteJid === FIXTURE_JID ? { actor, writer } : null),
     now,
+    options.classifyCrm,
   );
   return {
     state,
     requirement,
     reads,
     writes,
+    writer,
     repository,
+    recordCrmReply(trusted: TrustedReplyContext, text: string, proof?: WriteDelivery) {
+      const source = trusted.commandMessages?.[0];
+      if (!source || !proof || proof.runId !== trusted.runId) return;
+      const previous = [...sources.keys()].at(-2);
+      for (const ref of proof.operations) {
+        const op = own(actor, ref.id);
+        if (!op || op.state !== 'PROPOSED' || ref.version !== op.version) continue;
+        const card = crmCard(op);
+        if (!card) continue;
+        if (
+          (op.proposalRunId === trusted.runId &&
+            text.endsWith(card) &&
+            !text.slice(0, -card.length).includes('?')) ||
+          (previous &&
+            delivered.get(previous) === ref.id &&
+            text.endsWith(CRM_REASK) &&
+            !text.slice(0, -CRM_REASK.length).includes('?'))
+        ) {
+          delivered.set(source.id, ref.id);
+        }
+      }
+    },
     trusted(text: string, forwarded = false): TrustedReplyContext {
       const id = randomUUID();
       const source = { id, text, kind: 'text', receivedAtMs: now(), currentTurn: true, forwarded };
       sources.set(id, source);
       return {
         key: { remoteJid: FIXTURE_JID },
-        runId: randomUUID(),
+        runId: mode === 'requirements' ? id : randomUUID(),
         checkpointLease: { leaseToken: randomUUID() },
         commandMessages: [source],
       };
@@ -671,6 +733,7 @@ export function createTranscriptFixture(
     snapshot() {
       return clone({
         active: state.active,
+        ...(requirement ? { requirement: requirement.state } : {}),
         rfqs: state.rfqs,
         notes: [...notes.values()],
         operations: [...operations.values()].map((op) => ({

@@ -38,7 +38,7 @@ flowchart TD
   D --> E[Publish PROPOSED and deliver preview]
   P -->|direct_request| R[Freeze call; validate identity, schema, sources and run lease]
   R --> H
-  E --> F[Later direct confirm CODE]
+  E --> F[Employee confirms the delivered preview]
   F --> G[Verify actor, delivery, expiry and current tool contract]
   G --> H[Persist APPROVED then DISPATCHING]
   H --> I[Call Context Engine once with frozen operation ID]
@@ -47,7 +47,17 @@ flowchart TD
   K --> L[Authorize receipt delivery without replaying the write]
 ```
 
-For `confirmation`, the user receives exact material fields and `confirm CODE` / `cancel CODE`. The proposal lasts one hour. The runtime requires a later, standalone, directly typed command in the same private conversation, from the same currently active employee and phone binding. The original proposal must already be recorded as sent, with an encrypted delivery receipt naming this operation and its published version, and the actual reply containing the confirmation code. A sent fallback or stale draft does not satisfy this proof. The final confirmation must be typed.
+For deal edits, Ramesh shows the exact server preview and asks “Should I save these changes?” The employee has one hour to reply in the same private chat from the same active phone binding. A single typed reply such as “yeah”, “go on” or “haan kar do” saves the displayed change. “No”, “not yet” or “cancel” declines it. “Maybe” keeps it pending and prompts for a clear answer. Forwarded messages, batched replies and quotes of a different message cannot authorize it. The immediately preceding turn must be the delivered preview or a yes/no clarification bound to it. Ramesh verifies the encrypted receipt, the published operation version and the actual preview text. A revision needs its own preview. An intervening topic ends the opportunity to approve the previous edit with a bare yes.
+
+For a complete arithmetic or unit conversion question following “also” or “and”, Ramesh can answer locally with its calculator. The calculation must use explicit numbers and supported operators or units.
+
+Ramesh uses OpenAI Decisions for a recognized yes or no followed by a separate read request. Plain replies, corrections, new RFQs and unrelated messages skip that call. “Yeah but make it 5” goes back to the assistant for a revised preview. In “Yeah, also show my tasks”, the classifier checks the entire message for conditions or corrections. It cannot choose a record or supply an approval.
+
+The selected intent must match the typed action with confidence above 0.5. The separate request needs a probability above 0.5 for an explicit question or at least 0.9 for a request such as “show my tasks”. If either check fails, the assistant can answer the separate question and ask again for a yes or no. A later topic change ends the opportunity to confirm.
+
+Only the additional request goes to the assistant for an answer. It can read personal tasks and business data. Write tools are unavailable for that answer, and the original receipt survives even if the separate request fails.
+
+Other confirmation tools and cards already sent with codes still require their original typed `confirm CODE` or `cancel CODE`. Their delivery proof includes the displayed code. Explicit new RFQs keep their current direct creation policy.
 
 For `direct_request`, the current employee request authorizes the tool call, without a separate model verdict or confirmation code. The agent resolves semantic intent, the target and any conditions before calling; code checks identity, permission, schema, source provenance, record preconditions and the operation journal. These checks do not prove that the agent interpreted the request correctly. Forwarded messages, extracted attachment text, quoted instructions, native-location labels and historical messages cannot authorize either path. A direct voice request can supply intent through its trusted transcript. Permission, source provenance, lease ownership, frozen arguments and duplicate prevention apply to both policies.
 

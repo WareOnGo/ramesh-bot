@@ -1280,3 +1280,39 @@ test('write recovery and discovery isolation preserve caller cancellation and ch
     }
   }
 });
+
+test('an unmatched confirmation asks for a fresh edit even if review leaves a partial answer', async () => {
+  const question = 'Which change should I prepare?';
+  const writes = writeRun({ sourceNeededReply: question });
+  const fake = model([{ name: 'write_history', args: {} }], {
+    supplement: 'I found earlier activity.',
+  });
+  const complete = fake.fake.complete.bind(fake.fake);
+  fake.fake.complete = async (request, signal) => {
+    if (request.stage !== 'verifier') return complete(request, signal);
+    return output(
+      JSON.stringify({
+        supported: false,
+        feedback: 'Missing edit details.',
+        repair: 'format',
+        reason: 'incomplete_answer',
+        remainder_supported: true,
+        findings: [
+          {
+            severity: 'blocking',
+            kind: 'scope',
+            message: 'The target is unclear.',
+            quote: '',
+            replacement: null,
+            references: [],
+          },
+        ],
+      }),
+    );
+  };
+  const result = await buildSalesGraph(fake.fake, async () => ({ status: 'denied' }), {
+    writes: writes.run,
+  }).invoke({ ...input, input: 'yeah' });
+  assert.equal(result.reply, question);
+  assert.equal(writes.finalized(), 0);
+});

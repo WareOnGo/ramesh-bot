@@ -1,6 +1,9 @@
 /** Model-free, isolated PostgreSQL evidence for approval, recovery and transactional audit. */
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
+import { crmCard, CRM_REASK } from '../../src/modules/writes/crm-confirmation.js';
+import { writeTransportMessageId } from '../../src/infrastructure/whatsapp/reminder-quote.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { proto, type WAMessage } from '@whiskeysockets/baileys';
 import { WriteRepository } from '../../src/infrastructure/database/write.repository.js';
@@ -18,7 +21,13 @@ import {
   UNAVAILABLE_REPLY,
 } from '../../src/modules/assistant/assistant.service.js';
 import { PersonalToolService } from '../../src/modules/scheduling/personal-tools.js';
-import { getWriteDelivery } from '../../src/modules/messaging/delivery-evidence.js';
+import { createTranscriptFixture } from '../../scripts/lib/transcript-fixture.js';
+import { REQUIREMENT_DEAL_ID } from '../../scripts/lib/requirement-fixture.js';
+import {
+  contextDeliveryBundle,
+  getWriteDelivery,
+  writeDeliveryBundle,
+} from '../../src/modules/messaging/delivery-evidence.js';
 import type {
   WriteActor,
   WriteCommandContext,
@@ -70,7 +79,12 @@ test(
     async function command(
       f: Fixture,
       text: string,
-      options: { forwarded?: boolean; actor?: WriteActor; kind?: 'text' | 'location' } = {},
+      options: {
+        quote?: string;
+        forwarded?: boolean;
+        actor?: WriteActor;
+        kind?: 'text' | 'location';
+      } = {},
     ) {
       const who = options.actor ?? actor,
         id = randomUUID();
@@ -80,8 +94,13 @@ test(
         message:
           options.kind === 'location'
             ? { locationMessage: { degreesLatitude: 12.1, degreesLongitude: 77.2, name: text } }
-            : options.forwarded
-              ? { extendedTextMessage: { text, contextInfo: { isForwarded: true } } }
+            : options.forwarded || options.quote
+              ? {
+                  extendedTextMessage: {
+                    text,
+                    contextInfo: { isForwarded: !!options.forwarded, stanzaId: options.quote },
+                  },
+                }
               : { conversation: text },
       };
       const candidate = toInboxCandidate(message, [])!;
@@ -144,7 +163,7 @@ test(
         ? {
             version: 1,
             kind: 'business',
-            text: `Review the synthetic point\nconfirm ${op.confirmationCode}`,
+            text: crmCard(op) ?? `Review the synthetic point\nconfirm ${op.confirmationCode}`,
           }
         : 'synthetic-reply';
       assert.equal(
@@ -182,7 +201,458 @@ test(
       tools: [op.payload.toolName],
       expiresAt: new Date(Date.now() + 300000).toISOString(),
     });
+    async function dealPreview(f: Fixture, legacy = false) {
+      const c = await command(f, 'Change the budget to 22');
+      const definition = JSON.parse(
+        readFileSync(
+          new URL('../fixtures/requirement-tool-catalogue.json', import.meta.url),
+          'utf8',
+        ),
+      ).find((tool: { name: string }) => tool.name === 'update_crm_requirement');
+      const draft = await f.repo.propose(c.ctx, {
+        ...payload(),
+        toolName: definition.name,
+        toolSchema: definition.inputSchema,
+        toolMeta: definition._meta,
+        sourceFamily: 'crm',
+        executionMode: 'confirmation',
+        summary: 'Update deal budget',
+        previewText: '*Update Fixture Storage*\n• Budget: 20 → 22',
+        arguments: {
+          id: randomUUID(),
+          expected_updated_at: new Date().toISOString(),
+          changes: { budget: '22' },
+          raw_text: 'Change the budget to 22',
+          preview_hash: '1'.repeat(64),
+        },
+      });
+      const op = await f.repo.publish(c.ctx, draft.operationId, draft.version);
+      if (legacy)
+        await sendTurn(
+          f,
+          c.job,
+          `${op.payload.previewText}\n\nNothing has been changed yet. Reply with exactly:\nconfirm ${op.confirmationCode}\n\nOr cancel ${op.confirmationCode}.`,
+          delivery(op, c.job),
+        );
+      else await deliver(f, c.job);
+      return op;
+    }
+    async function sendTurn(
+      f: Fixture,
+      job: MessageJob,
+      text: string,
+      write?: WriteDelivery,
+      extra?: string,
+    ) {
+      const evidence =
+        write &&
+        cipher.seal(
+          'business-delivery',
+          job.id,
+          contextDeliveryBundle(
+            {
+              key: 'a'.repeat(64),
+              owner: 'b'.repeat(64),
+              employeeId: actor.employeeId,
+              chatId: actor.chatId,
+            },
+            writeDeliveryBundle(write, undefined, extra),
+          ),
+        );
+      assert.equal(
+        await f.queue.handoff(
+          job,
+          cipher.seal(
+            'outbound-reply',
+            job.id,
+            write ? { version: 1, kind: 'business', text } : text,
+          ),
+          new Date(),
+          evidence,
+          undefined,
+          write,
+        ),
+        true,
+      );
+      const outgoing = (await f.queue.claimOutbound(120000))!;
+      assert.equal(await f.queue.beginSend(outgoing), true);
+      assert.equal(await f.queue.complete(outgoing, 'SENT'), true);
+    }
     try {
+      await t.test(
+        'the production service accepts a delivered re-ask, checks the nested receipt and saves once',
+        async () => {
+          const f = fixture();
+          const crm = createTranscriptFixture('requirements', Date.now);
+          const service = new BusinessWriteService(
+            f.repo,
+            async () => ({ actor, writer: crm.writer }),
+            Date.now,
+            async () => ({ intent: 'uncertain', additional: false }),
+          );
+          const signal = AbortSignal.timeout(10000);
+          async function turn(text: string) {
+            const { ctx, job } = await command(f, text);
+            const trusted = {
+              key: { remoteJid: actor.chatId, fromMe: false },
+              runId: ctx.runId,
+              checkpointLease: { leaseToken: ctx.leaseToken },
+              commandMessages: [
+                {
+                  id: ctx.sourceMessageId,
+                  text,
+                  forwarded: false,
+                  receivedAtMs: ctx.requestTimeMs,
+                },
+              ],
+            };
+            return { trusted, job };
+          }
+          const start = await turn('Set Fixture Acme Storage priority to 4');
+          const run = (await service.open(start.trusted, signal))!;
+          await run.execute(
+            'update_crm_requirement',
+            JSON.stringify({
+              id: REQUIREMENT_DEAL_ID,
+              expected_updated_at: crm.requirement!.state.deal.updatedAt,
+              changes: { priority: 4 },
+              _source_message_ids: [start.job.id],
+            }),
+            signal,
+          );
+          const proposed = (await run.finalize(signal))!;
+          assert.match(proposed.text, /Should I save these changes/);
+          assert.ok(
+            proposed.delivery.history?.activity.some(
+              (entry) =>
+                entry.tool === 'update_crm_requirement' && entry.status === 'awaiting_confirmation',
+            ),
+          );
+          assert.equal(
+            await service.canDeliver(start.trusted.key, proposed.delivery, signal),
+            true,
+          );
+          await sendTurn(f, start.job, proposed.text, proposed.delivery);
+          const maybe = await turn('maybe');
+          const question = (await service.recover(maybe.trusted, signal))!;
+          assert.equal(question.text, CRM_REASK);
+          assert.equal(
+            await service.canDeliver(maybe.trusted.key, question.delivery, signal),
+            true,
+          );
+          await sendTurn(f, maybe.job, question.text, question.delivery);
+          assert.equal(crm.state.writes.length, 0);
+          const accept = await turn('go on');
+          const saved = (await service.recover(accept.trusted, signal))!;
+          assert.match(saved.text, /^Saved the changes/);
+          assert.equal(await service.canDeliver(accept.trusted.key, saved.delivery, signal), true);
+          await sendTurn(f, accept.job, saved.text, saved.delivery);
+          const repeat = await turn('yeah');
+          assert.equal(await service.recover(repeat.trusted, signal), undefined);
+          assert.equal(crm.requirement!.state.deal.priority, '4');
+          assert.equal(crm.requirement!.state.logs.length, 1);
+          assert.equal(crm.state.writes.length, 1);
+        },
+      );
+      await t.test(
+        'a quoted WhatsApp reply matches the actual delivered clarification after a worker restart',
+        async () => {
+          const f = fixture();
+          const crm = createTranscriptFixture('requirements', Date.now);
+          const bot = '919000000024@s.whatsapp.net';
+          const sent: { text: string; id?: string }[] = [];
+          const start = 'Set priority to 4 on Fixture Acme Storage';
+          const message = (text: string, quote?: string): WAMessage => ({
+            key: { remoteJid: actor.chatId, id: randomUUID(), fromMe: false },
+            messageTimestamp: Math.floor(Date.now() / 1000),
+            message: quote
+              ? {
+                  extendedTextMessage: { text, contextInfo: { stanzaId: quote, participant: bot } },
+                }
+              : { conversation: text },
+          });
+          // Use the real consumer and a new journal connection for every turn.
+          async function turn(input: WAMessage) {
+            const writes = new BusinessWriteService(
+              new WriteRepository(db.runtime, f.account, key),
+              async () => ({ actor, writer: crm.writer }),
+            );
+            const assistant = new AssistantService(
+              { model: 'no-model', timeoutMs: 5000 },
+              {
+                async complete() {
+                  assert.fail('a direct CRM reply needs no model');
+                },
+              },
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              { businessWrites: writes },
+            );
+            const consumer = new DurableMessages(
+              new MessageQueueRepository(db.runtime, f.account),
+              {
+                accountId: f.account,
+                encryptionKey: key,
+                maxAgeMs: 300000,
+                capacity: 10,
+                leaseMs: 30000,
+                pollMs: 5,
+                agentRuns: true,
+                waitBeforeReply: async () => true,
+                prepareReply: async (candidate, signal, trusted) => {
+                  if (candidate.text !== start)
+                    return assistant.prepare(candidate, signal, trusted);
+                  const run = (await writes.open(trusted, signal!))!;
+                  await run.execute(
+                    'update_crm_requirement',
+                    JSON.stringify({
+                      id: REQUIREMENT_DEAL_ID,
+                      expected_updated_at: crm.requirement!.state.deal.updatedAt,
+                      changes: { priority: 4 },
+                      _source_message_ids: [trusted!.runId],
+                    }),
+                    signal!,
+                  );
+                  const preview = (await run.finalize(signal!))!;
+                  return {
+                    text: preview.text,
+                    businessEvidence: writeDeliveryBundle(preview.delivery),
+                  };
+                },
+                businessPreflight: (input, proof, signal) =>
+                  writes.canDeliver(input.key, getWriteDelivery(proof), signal),
+              },
+            );
+            const enqueue = () => consumer.enqueue(input, toInboxCandidate(input, [bot])!);
+            assert.equal(await enqueue(), 'queued');
+            const stop = new AbortController();
+            await consumer.consume(
+              {
+                botJids: [bot],
+                on: () => () => {},
+                async close() {},
+                async saveCredentials() {},
+                async reply(_msg, text, options) {
+                  sent.push({ text, id: options?.messageId });
+                },
+              },
+              AbortSignal.any([stop.signal, AbortSignal.timeout(10000)]),
+              (outcome) => stop.abort(outcome),
+            );
+            assert.equal(stop.signal.reason, 'sent');
+            assert.equal(await enqueue(), 'duplicate');
+            return sent.at(-1)!;
+          }
+          const preview = await turn(message(start));
+          assert.match(preview.text, /Should I save these changes/);
+          assert.ok(preview.id);
+          const reask = await turn(message('maybe', preview.id));
+          assert.equal(reask.text, CRM_REASK);
+          assert.ok(reask.id);
+          assert.notEqual(reask.id, preview.id);
+          assert.equal(crm.state.writes.length, 0);
+          const saved = await turn(message('yeah', reask.id));
+          assert.match(saved.text, /^Saved the changes/);
+          assert.equal(saved.id, undefined);
+          assert.equal(sent.length, 3);
+          assert.equal(crm.state.writes.length, 1);
+          assert.equal(crm.requirement!.state.logs.length, 1);
+        },
+      );
+      await t.test(
+        'the exact delivered CRM preview supports a typed reply, recheck after restart and one dispatch',
+        async () => {
+          for (const quoted of [false, true]) {
+            const f = fixture(),
+              op = await dealPreview(f);
+            const c = await command(
+              f,
+              'Yeah, go ahead!',
+              quoted ? { quote: writeTransportMessageId(f.account, op.proposalRunId) } : {},
+            );
+            assert.equal((await f.repo.findCrmPreview(c.ctx))?.operationId, op.operationId);
+            const approved = await f.repo.approve(c.ctx, op.operationId, op.version);
+            const restarted = new WriteRepository(db.runtime, f.account, key);
+            assert.equal((await restarted.findByRun(c.ctx))?.state, 'APPROVED');
+            const claim = await restarted.claim(c.ctx, op.operationId, approved.version);
+            assert.ok(claim);
+            assert.deepEqual(claim.operation.payload.arguments, op.payload.arguments);
+            const saved = await restarted.finish(c.ctx, op.operationId, claim.dispatchToken, {
+              operation_id: op.operationId,
+              outcome: 'updated',
+              code: 'UPDATED',
+              message: 'Saved',
+            });
+            assert.equal(saved.state, 'SUCCEEDED');
+            await sendTurn(f, c.job, 'Saved', delivery(saved, c.job));
+            const duplicate = await command(f, 'yes');
+            assert.equal(await restarted.findCrmPreview(duplicate.ctx), null);
+            await assert.rejects(restarted.claim(duplicate.ctx, op.operationId, saved.version));
+            assert.equal(
+              (await restarted.auditRecent(actor)).filter(
+                (event) => event.kind === 'dispatch_claimed',
+              ).length,
+              1,
+            );
+          }
+        },
+      );
+      await t.test(
+        'the delivered CRM card determines which confirmation format is valid across rollout',
+        async () => {
+          for (const legacy of [true, false]) {
+            const f = fixture();
+            const op = await dealPreview(f, legacy);
+            const typed = await command(f, `confirm ${op.confirmationCode}`);
+            if (legacy) {
+              assert.equal(await f.repo.findCrmPreview(typed.ctx), null);
+              const approved = await f.repo.approve(
+                typed.ctx,
+                op.operationId,
+                op.version,
+                op.confirmationCode,
+              );
+              assert.equal(approved.state, 'APPROVED');
+            } else {
+              await assert.rejects(
+                f.repo.approve(typed.ctx, op.operationId, op.version, op.confirmationCode),
+                hasCode('WRITE_PROPOSAL_NOT_DELIVERED'),
+              );
+            }
+          }
+          const f = fixture();
+          const legacy = await dealPreview(f, true);
+          const yes = await command(f, 'yeah');
+          await assert.rejects(
+            f.repo.approve(yes.ctx, legacy.operationId, legacy.version),
+            hasCode('WRITE_PROPOSAL_NOT_DELIVERED'),
+          );
+        },
+      );
+      await t.test(
+        'an uncertain CRM reply can be clarified, then cancelled without a code',
+        async () => {
+          const f = fixture(),
+            op = await dealPreview(f);
+          const maybe = await command(f, 'maybe');
+          await assert.rejects(
+            f.repo.approve(maybe.ctx, op.operationId, op.version),
+            hasCode('WRITE_CONFIRMATION_REQUIRED'),
+          );
+          const extra = 'You have 3 tasks today.';
+          await sendTurn(
+            f,
+            maybe.job,
+            [extra, CRM_REASK].join('\n\n'),
+            delivery(op, maybe.job),
+            extra,
+          );
+          const no = await command(f, 'No thanks');
+          assert.equal((await f.repo.findCrmPreview(no.ctx))?.operationId, op.operationId);
+          await assert.rejects(
+            f.repo.approve(no.ctx, op.operationId, op.version),
+            hasCode('WRITE_CONFIRMATION_REQUIRED'),
+          );
+          assert.equal(
+            (await f.repo.cancel(no.ctx, op.operationId, op.version)).state,
+            'CANCELLED',
+          );
+          const restarted = new WriteRepository(db.runtime, f.account, key);
+          const replay = await restarted.findByRun(no.ctx);
+          assert.equal(replay?.operationId, op.operationId);
+          assert.equal(replay?.state, 'CANCELLED');
+        },
+      );
+      await t.test(
+        'CRM assent never skips an intervening turn or resolves an older edit after a revision',
+        async () => {
+          const f = fixture(),
+            first = await dealPreview(f),
+            revised = await dealPreview(f);
+          const confirm = await command(f, 'go on');
+          assert.equal(
+            (await f.repo.findCrmPreview(confirm.ctx))?.operationId,
+            revised.operationId,
+          );
+          await assert.rejects(
+            f.repo.approve(confirm.ctx, first.operationId, first.version),
+            hasCode('WRITE_PROPOSAL_NOT_DELIVERED'),
+          );
+          await sendTurn(f, confirm.job, 'Unrelated answer');
+          const later = await command(f, 'yes');
+          assert.equal(await f.repo.findCrmPreview(later.ctx), null);
+          await assert.rejects(
+            f.repo.approve(later.ctx, revised.operationId, revised.version),
+            hasCode('WRITE_PROPOSAL_NOT_DELIVERED'),
+          );
+        },
+      );
+      await t.test(
+        'CRM approval rechecks delivery, actor, source, exact diff and conversation boundary under lock',
+        async () => {
+          for (const fault of [
+            'fallback',
+            'changed',
+            'stale',
+            'actor',
+            'forward',
+            'wrong-quote',
+            'batch',
+            'queued',
+            'correction',
+            'legacy',
+          ]) {
+            const f = fixture(),
+              op = fault === 'legacy' ? await proposed(f) : await dealPreview(f);
+            const c = await command(f, fault === 'correction' ? 'yes but make it 23' : 'yes', {
+              forwarded: fault === 'forward',
+              quote: fault === 'wrong-quote' ? 'other-card' : undefined,
+            });
+            const ctx = fault === 'actor' ? { ...c.ctx, employeeId: 99 } : c.ctx;
+            if (['fallback', 'changed', 'stale', 'queued', 'batch'].includes(fault))
+              assert.ok(await f.repo.findCrmPreview(ctx), fault);
+            if (fault === 'fallback' || fault === 'changed') {
+              const text =
+                fault === 'fallback' ? 'Please try again.' : crmCard(op)!.replace('22', '23');
+              await db.admin.query(
+                'UPDATE public."ramesh-messages" SET reply_encrypted=$2 WHERE id=$1',
+                [
+                  op.proposalRunId,
+                  cipher.seal('outbound-reply', op.proposalRunId, {
+                    version: 1,
+                    kind: 'business',
+                    text,
+                  }),
+                ],
+              );
+            }
+            if (fault === 'stale')
+              await db.admin.query(
+                'UPDATE public."ramesh-write-operations" SET published_version=1 WHERE id=$1',
+                [op.operationId],
+              );
+            if (fault === 'queued')
+              await db.admin.query(
+                'UPDATE public."ramesh-messages" SET finished_at=clock_timestamp()+interval \'30 seconds\' WHERE id=$1',
+                [op.proposalRunId],
+              );
+            if (fault === 'batch')
+              await db.admin.query(
+                'UPDATE public."ramesh-inbound-queue" SET batch_count=2 WHERE message_id=$1',
+                [c.job.id],
+              );
+            if (fault !== 'correction') assert.equal(await f.repo.findCrmPreview(ctx), null, fault);
+            await assert.rejects(f.repo.approve(ctx, op.operationId, op.version), fault);
+            assert.equal(
+              (await f.repo.receiptLookup(actor, op.operationId))?.state,
+              'PROPOSED',
+              fault,
+            );
+          }
+        },
+      );
       await t.test(
         'source-capacity migration preserves existing intent and remains repeatable',
         async () => {

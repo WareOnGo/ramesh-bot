@@ -78,6 +78,9 @@ test('actual write catalogue failure still allows an independently authorized pe
       async authorizeSource() {
         return source;
       },
+      async findCrmPreview() {
+        return null;
+      },
       async findByRun() {
         return null;
       },

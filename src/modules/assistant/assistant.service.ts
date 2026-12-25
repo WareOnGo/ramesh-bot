@@ -190,7 +190,23 @@ export class AssistantService {
     let contextDelivery: ContextDelivery | undefined;
     const protect = (evidence?: unknown) =>
       contextDelivery ? contextDeliveryBundle(contextDelivery, evidence) : evidence;
+    let mixedWrite: BusinessWriteReply | undefined;
     const finish = async (reply: Omit<AssistantReply, 'trace'>): Promise<AssistantReply> => {
+      // Preserve the verified outcome and keep a pending confirmation question last.
+      if (mixedWrite) {
+        const pending = mixedWrite.awaitingConfirmation;
+        const extra =
+          reply.text === UNAVAILABLE_REPLY ||
+          (pending && reply.text.includes('?')) ||
+          reply.text.length + mixedWrite.text.length + 2 > 16000
+            ? 'I couldn’t finish the separate request. Please ask me for that part again.'
+            : reply.text;
+        reply = {
+          ...reply,
+          text: (pending ? [extra, mixedWrite.text] : [mixedWrite.text, extra]).join('\n\n'),
+          businessEvidence: writeDeliveryBundle(mixedWrite.delivery, reply.businessEvidence, extra),
+        };
+      }
       const evidence = protect(reply.businessEvidence);
       let remembered = false;
       const key = this.key(message);
@@ -263,12 +279,26 @@ export class AssistantService {
         : recoveryDeadline;
       personal =
         !message.isGroup && trusted?.key.remoteJid === message.chatId
-          ? await this.runtime.personalTools?.open(trusted, recoverySignal)
+          ? await this.runtime.personalTools?.open(
+              trusted,
+              recoverySignal,
+              !!recoveredWrite?.followUp,
+            )
           : undefined;
       if (personal) bindUsageEmployee(personal.employeeId);
       const recovered = await personal?.recover(recoverySignal);
       // A mixed turn can commit a personal batch and publish a business proposal before
       // handoff crashes. Preserve both receipts so delivery retains both authorization fences.
+      if (recoveredWrite?.followUp && recoveredWrite.awaitingConfirmation)
+        events.push({
+          stage: 'crm_confirmation',
+          code: 'CRM_CONFIRMATION_UNCERTAIN',
+          blocking: false,
+        });
+      if (recoveredWrite?.followUp && !recovered) {
+        mixedWrite = recoveredWrite;
+        recoveredWrite = undefined;
+      }
       if (recoveredWrite)
         return finish({
           text: [recovered?.text, recoveredWrite.text].filter(Boolean).join('\n\n'),
@@ -301,7 +331,7 @@ export class AssistantService {
         writeSources = prepared?.writeSources;
         if (prepared?.reply !== undefined) return finish({ text: prepared.reply });
       }
-      if (writeSignal && trusted) {
+      if (writeSignal && trusted && !mixedWrite) {
         try {
           writes = await this.runtime.businessWrites?.open(trusted, writeSignal, writeSources);
         } catch (error) {
@@ -379,7 +409,7 @@ export class AssistantService {
         combined.throwIfAborted();
         const inputState = {
           input:
-            this.input(message) +
+            (mixedWrite?.followUp ?? this.input(message)) +
             (trusted?.mediaContext ? `\nAttachment source data:\n${trusted.mediaContext}` : ''),
           history:
             this.businessReads?.toolLoop || personal || writes

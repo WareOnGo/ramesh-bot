@@ -1370,3 +1370,19 @@ test('stored delivery outcome remains visible after reminder occurrence history 
   });
   assert.match(text, /last delivery missed/);
 });
+
+test('a separate question on a CRM confirmation turn can list tasks without staging personal changes', async () => {
+  const { service, applied } = harness();
+  const run = (await service.open(trusted, signal(), true))!;
+  assert.ok(run.hasTool('personal_list'));
+  assert.ok(!run.hasTool('personal_apply'));
+  assert.ok(!run.context.includes(input));
+  assert.ok(run.tools.every((tool) => tool.annotations?.readOnlyHint));
+  assert.equal(
+    (await run.execute('personal_list', JSON.stringify({ kind: 'task' }), signal())).ok,
+    true,
+  );
+  assert.equal((await run.execute('personal_apply', JSON.stringify(batch), signal())).ok, false);
+  assert.equal(run.pendingOperations.length, 0);
+  assert.deepEqual(applied, []);
+});

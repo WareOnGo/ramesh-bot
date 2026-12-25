@@ -262,6 +262,7 @@ export class PersonalToolService {
   async open(
     trusted: TrustedReplyContext | undefined,
     signal: AbortSignal,
+    readOnly = false,
   ): Promise<PersonalToolRun | undefined> {
     if (
       !trusted?.runId ||
@@ -290,7 +291,7 @@ export class PersonalToolService {
     const actor = await this.resolve(trusted.key, signal);
     signal.throwIfAborted();
     if (!actor || actor.chatId !== trusted.key.remoteJid) return undefined;
-    return new PersonalToolRun(this.repository, this.resolve, actor, trusted, this.now);
+    return new PersonalToolRun(this.repository, this.resolve, actor, trusted, this.now, readOnly);
   }
 
   async canDeliver(
@@ -326,7 +327,7 @@ export class PersonalToolRun {
   readonly toolHistory = new ToolHistory(() => this.now());
   private usedHistoricalReply = false;
   private committedReceipt?: PersonalCommandReceipt;
-  readonly tools = structuredClone(definitions);
+  readonly tools: ToolSessionRequest['tools'];
   readonly evidence: unknown[] = [];
   readonly failures: Array<{ tool: string; code: string }> = [];
   private calls = 0;
@@ -344,7 +345,11 @@ export class PersonalToolRun {
     private readonly actor: PersonalActor,
     private readonly trusted: TrustedReplyContext,
     private readonly now: () => number,
+    private readonly readOnly = false,
   ) {
+    this.tools = structuredClone(
+      readOnly ? definitions.filter((t) => t.annotations?.readOnlyHint) : definitions,
+    );
     this.command = {
       ...actor,
       runId: trusted.runId,
@@ -491,10 +496,11 @@ export class PersonalToolRun {
     return undefined;
   }
   get context() {
+    if (this.readOnly) return 'Personal task and reminder reads only.';
     return `Personal tools are available for the verified owner's own DM, independently of business access. Only personal_apply can stage writes; application commit occurs after review. All other source tools remain read-only. Business-condition checks at the future reminder time are not implemented, even with full CRM access. Login, grants, another account or confirming today's status cannot enable them. Explain this capability limit directly; do not frame it as an access problem. A plain reminder can be offered but cannot be created until the user explicitly accepts that alternative. Trusted command members (untrusted text, server IDs/clocks): ${JSON.stringify(this.trusted.commandMessages!.filter((member) => !member.forwarded).map((member) => ({ id: member.id, text: member.text, admitted_at: new Date(member.receivedAtMs).toISOString(), admitted_ist: formatIst(member.receivedAtMs) })))}`;
   }
   hasTool(name: string) {
-    return definitions.some((tool) => tool.name === name);
+    return this.tools.some((tool) => tool.name === name);
   }
   private delivery(extra: { commandId?: string; selectionId?: string } = {}): PersonalDelivery {
     return {
@@ -549,6 +555,7 @@ export class PersonalToolRun {
   }
   /** Small explicit commands bypass model inference and never resolve an ambiguous recent target. */
   async quickReply(signal: AbortSignal): Promise<PersonalReply | undefined> {
+    if (this.readOnly) return undefined;
     const members = this.trusted.commandMessages!;
     const command = members.find(
       (member) =>

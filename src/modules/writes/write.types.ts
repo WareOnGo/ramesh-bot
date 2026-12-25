@@ -102,6 +102,8 @@ export interface WriteRepositoryPort {
   ): Promise<WriteOperation>;
   /** Only a standalone direct recovery request for the sole unresolved approved direct operation. */
   findDirectRecovery(ctx: WriteCommandContext): Promise<WriteOperation | null>;
+  /** Only the deal preview delivered immediately before this standalone reply. */
+  findCrmPreview(ctx: WriteCommandContext): Promise<WriteOperation | null>;
   findByCode(
     actor: WriteActor,
     code: string,
@@ -111,7 +113,7 @@ export interface WriteRepositoryPort {
     ctx: WriteCommandContext,
     id: string,
     expectedVersion: number,
-    code: string,
+    code?: string,
   ): Promise<WriteOperation>;
   claim(
     ctx: WriteCommandContext,

@@ -264,6 +264,9 @@ function harness(resultData?: Record<string, unknown>, onToolActivity?: () => vo
         ? structuredClone(op)
         : null;
     },
+    async findCrmPreview() {
+      return null;
+    },
     async findByCode(a, code) {
       const op = [...operations.values()].find((op) => op.confirmationCode === code);
       return op ? owned(a, op.operationId) : null;

@@ -8,6 +8,12 @@ import type { InboxContent } from './inbox.repository.js';
 import { MediaRepository } from './media.repository.js';
 import type { MediaStore } from '../../modules/media/media.types.js';
 import { readAttachmentSource } from '../../modules/media/attachment-source.js';
+import {
+  withoutContextDelivery,
+  writeDeliveryBundleSchema,
+} from '../../modules/messaging/delivery-evidence.js';
+import { CRM_REASK, crmCard, crmCommand } from '../../modules/writes/crm-confirmation.js';
+import { writeTransportMessageId } from '../whatsapp/reminder-quote.js';
 import { decodeReply } from '../../modules/messaging/reply-payload.js';
 import { writeContract } from '../../modules/context-engine/write-contract.js';
 import {
@@ -588,7 +594,7 @@ export class WriteRepository implements WriteRepositoryPort {
       const rows = (
         await db.query(
           `SELECT o.* FROM public."ramesh-write-operations" o WHERE o.account_id=$1 AND o.owner_employee_id=$3 AND o.phone_e164=$4 AND o.chat_id=$5
-          AND (o.proposal_run_id=$2 OR EXISTS (SELECT 1 FROM public."ramesh-write-events" e WHERE e.operation_id=o.id AND e.account_id=o.account_id AND e.owner_employee_id=o.owner_employee_id AND e.phone_e164=o.phone_e164 AND e.chat_id=o.chat_id AND e.run_id=$2 AND e.source_message_id=$6 AND e.kind IN ('dispatch_claimed','cancelled'))) LIMIT 2`,
+          AND (o.proposal_run_id=$2 OR EXISTS (SELECT 1 FROM public."ramesh-write-events" e WHERE e.operation_id=o.id AND e.account_id=o.account_id AND e.owner_employee_id=o.owner_employee_id AND e.phone_e164=o.phone_e164 AND e.chat_id=o.chat_id AND e.run_id=$2 AND e.source_message_id=$6 AND e.kind IN ('approved','dispatch_claimed','cancelled'))) LIMIT 2`,
           [
             this.accountId,
             ctx.runId,
@@ -758,6 +764,126 @@ export class WriteRepository implements WriteRepositoryPort {
       return row ? this.operation(row) : null;
     });
   }
+  private delivered(message: Row, ctx: WriteCommandContext) {
+    try {
+      const bundle = writeDeliveryBundleSchema.parse(
+        withoutContextDelivery(
+          this.cipher.open('business-delivery', message.id, message.business_evidence_encrypted),
+        ),
+      );
+      const proof = bundle.write;
+      if (
+        proof.employeeId !== ctx.employeeId ||
+        proof.phoneE164 !== ctx.phoneE164 ||
+        proof.chatId !== ctx.chatId ||
+        proof.runId !== message.id ||
+        message.reply_kind !== 'business'
+      )
+        return null;
+      const reply = decodeReply(
+        this.cipher.open('outbound-reply', message.id, message.reply_encrypted),
+        message.reply_kind,
+      );
+      return { proof, text: reply.text, extra: bundle.otherText };
+    } catch {
+      return null;
+    }
+  }
+
+  private async crmPreview(
+    db: PoolClient,
+    ctx: WriteCommandContext,
+  ): Promise<WriteOperation | null> {
+    if (ctx.runId !== ctx.sourceMessageId) return null;
+    // Select the preceding turn before filtering on kind/state. Skipping a newer question,
+    // reminder or undelivered revision would let a stray yes approve an older deal.
+    const previous = (
+      await db.query(
+        `SELECT m.id,m.business_evidence_encrypted,m.reply_encrypted,m.reply_kind,c.payload_encrypted
+       FROM public."ramesh-messages" c JOIN public."ramesh-inbound-queue" q ON q.message_id=c.id
+       JOIN public."ramesh-messages" m ON m.account_id=c.account_id AND m.chat_id=c.chat_id AND m.id=(
+         SELECT coalesce(b.batch_parent,p.id) FROM public."ramesh-messages" p
+         LEFT JOIN public."ramesh-inbound-queue" b ON b.message_id=p.id AND b.account_id=p.account_id
+         WHERE p.account_id=c.account_id AND p.chat_id=c.chat_id AND p.queue_order<c.queue_order
+         ORDER BY p.queue_order DESC LIMIT 1)
+       WHERE c.id=$1 AND c.account_id=$2 AND c.chat_id=$3 AND q.batch_count=1
+       AND m.origin='whatsapp' AND m.state='SENT' AND m.reply_kind='business'
+       AND m.finished_at<=c.created_at AND date_trunc('second',m.finished_at)<=c.sent_at`,
+        [ctx.runId, this.accountId, ctx.chatId],
+      )
+    ).rows[0];
+    if (!previous) return null;
+    const delivered = this.delivered(previous, ctx);
+    if (!delivered?.proof.tools.includes('update_crm_requirement')) return null;
+    const original = this.cipher.open('message', ctx.runId, previous.payload_encrypted);
+    if (!(original instanceof Uint8Array)) return null;
+    const candidate = toInboxCandidate(proto.WebMessageInfo.decode(original) as WAMessage, []);
+    if (
+      !candidate ||
+      candidate.forwarded ||
+      candidate.kind !== 'text' ||
+      (candidate.hasQuotedMessage &&
+        candidate.quotedUserMessageId !== writeTransportMessageId(this.accountId, previous.id))
+    )
+      return null;
+    const reask =
+      delivered.proof.operations.length === 1 &&
+      delivered.text ===
+        (delivered.extra ? [delivered.extra, CRM_REASK].join('\n\n') : CRM_REASK) &&
+      !delivered.extra?.includes('?');
+    const row = (
+      await db.query(
+        `SELECT * FROM public."ramesh-write-operations" WHERE account_id=$1 AND owner_employee_id=$2 AND phone_e164=$3 AND chat_id=$4
+       AND state='PROPOSED' AND ${reask ? 'id' : 'proposal_run_id'}=$5`,
+        [
+          this.accountId,
+          ctx.employeeId,
+          ctx.phoneE164,
+          ctx.chatId,
+          reask ? delivered.proof.operations[0]!.id : previous.id,
+        ],
+      )
+    ).rows[0];
+    if (
+      !row ||
+      !delivered.proof.operations.some(
+        (op) => op.id === row.id && op.version === row.published_version,
+      )
+    )
+      return null;
+    const operation = this.operation(row);
+    const card = crmCard(operation);
+    if (!card) return null;
+    const preview = reask ? await this.proposalDelivery(db, ctx, row) : delivered;
+    if (
+      !preview ||
+      !preview.text.endsWith(card) ||
+      preview.text.slice(0, -card.length).includes('?')
+    )
+      return null;
+    return operation;
+  }
+
+  async findCrmPreview(ctx: WriteCommandContext) {
+    return this.tx(ctx, (db) => this.crmPreview(db, ctx));
+  }
+
+  private async proposalDelivery(db: PoolClient, ctx: WriteCommandContext, row: Row) {
+    const message = (
+      await db.query(
+        `SELECT id,business_evidence_encrypted,reply_encrypted,reply_kind FROM public."ramesh-messages" WHERE id=$1 AND account_id=$2 AND chat_id=$3 AND origin='whatsapp' AND state='SENT' AND finished_at <= (SELECT created_at FROM public."ramesh-messages" WHERE id=$4 AND account_id=$2)`,
+        [row.proposal_run_id, this.accountId, ctx.chatId, ctx.sourceMessageId],
+      )
+    ).rows[0];
+    const delivered = message && this.delivered(message, ctx);
+    return delivered?.proof.operations.some(
+      (op: { id: string; version: number }) =>
+        op.id === row.id && op.version === row.published_version,
+    )
+      ? delivered
+      : null;
+  }
+
   private async confirmation(
     db: PoolClient,
     ctx: WriteCommandContext,
@@ -770,6 +896,22 @@ export class WriteRepository implements WriteRepositoryPort {
       source.kind === 'text'
         ? /^(confirm|cancel|retry) ([A-F0-9]{8})$/i.exec(source.text.trim())
         : null;
+    if (!match && source.kind === 'text' && code === undefined) {
+      const answer = crmCommand(source.text);
+      if (!answer || !actions.includes(answer.action))
+        throw new WriteStorageError('WRITE_CONFIRMATION_REQUIRED');
+      // Once approved, only this exact run/source can claim the frozen dispatch.
+      if (
+        row.approval_run_id === ctx.runId &&
+        row.approval_source_message_id === ctx.sourceMessageId &&
+        answer.action === 'confirm' &&
+        crmCard(this.operation(row))
+      )
+        return;
+      if ((await this.crmPreview(db, ctx))?.operationId !== row.id)
+        throw new WriteStorageError('WRITE_PROPOSAL_NOT_DELIVERED');
+      return;
+    }
     if (
       !match ||
       !actions.includes(match[1]!.toLowerCase()) ||
@@ -779,62 +921,20 @@ export class WriteRepository implements WriteRepositoryPort {
       throw new WriteStorageError('WRITE_CONFIRMATION_REQUIRED');
     if (ctx.runId === row.proposal_run_id)
       throw new WriteStorageError('WRITE_LATER_CONFIRMATION_REQUIRED');
-    // The durable approved transition records this proof before ordinary inbox cleanup.
     if (row.approval_run_id) return;
-    const delivered = await db.query(
-      `SELECT business_evidence_encrypted,reply_encrypted,reply_kind FROM public."ramesh-messages" WHERE id=$1 AND account_id=$2 AND chat_id=$3 AND origin='whatsapp' AND state='SENT' AND finished_at <= (SELECT created_at FROM public."ramesh-messages" WHERE id=$4 AND account_id=$2)`,
-      [row.proposal_run_id, this.accountId, ctx.chatId, ctx.sourceMessageId],
-    );
-    if (!delivered.rowCount) throw new WriteStorageError('WRITE_PROPOSAL_NOT_DELIVERED');
-    try {
-      const message = delivered.rows[0]!;
-      const bundle = this.cipher.open(
-        'business-delivery',
-        row.proposal_run_id,
-        message.business_evidence_encrypted,
-      ) as {
-        kind?: string;
-        version?: number;
-        write?: {
-          kind?: string;
-          version?: number;
-          employeeId?: number;
-          phoneE164?: string;
-          chatId?: string;
-          runId?: string;
-          operations?: Array<{ id?: string; version?: number }>;
-        };
-      };
-      const proof = bundle?.write;
-      const reply = decodeReply(
-        this.cipher.open('outbound-reply', row.proposal_run_id, message.reply_encrypted),
-        message.reply_kind,
-      );
-      if (
-        bundle.kind !== 'write_bundle' ||
-        bundle.version !== 1 ||
-        proof?.kind !== 'business_write' ||
-        proof.version !== 1 ||
-        proof.employeeId !== ctx.employeeId ||
-        proof.phoneE164 !== ctx.phoneE164 ||
-        proof.chatId !== ctx.chatId ||
-        proof.runId !== row.proposal_run_id ||
-        !Array.isArray(proof.operations) ||
-        !proof.operations.some((op) => op.id === row.id && op.version === row.published_version) ||
-        !reply.text
-          .split(/\r?\n/)
-          .some((line) => line.trim() === `confirm ${this.operation(row).confirmationCode}`)
-      )
-        throw new Error();
-    } catch {
+    const delivery = await this.proposalDelivery(db, ctx, row);
+    if (
+      !delivery?.text
+        .split(/\r?\n/)
+        .some((line: string) => line.trim() === `confirm ${this.operation(row).confirmationCode}`)
+    )
       throw new WriteStorageError('WRITE_PROPOSAL_NOT_DELIVERED');
-    }
   }
   async approve(
     ctx: WriteCommandContext,
     id: string,
     expectedVersion: number,
-    code: string,
+    code?: string,
   ): Promise<WriteOperation> {
     return this.tx(ctx, async (db) => {
       const row = await this.required(db, ctx, id, expectedVersion);

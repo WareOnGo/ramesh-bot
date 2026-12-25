@@ -7,10 +7,18 @@ import {
 
 /** Stable opaque ID for a single already-durable reminder dispatch, in the SDK's native format. */
 export function reminderTransportMessageId(accountId: string, jobId: string): string {
+  return transportId('reminder-delivery-v1', accountId, jobId);
+}
+
+export function writeTransportMessageId(accountId: string, jobId: string) {
+  return transportId('write-delivery-v1', accountId, jobId);
+}
+
+function transportId(kind: string, accountId: string, jobId: string) {
   return (
     '3EB0' +
     createHash('sha256')
-      .update(JSON.stringify(['reminder-delivery-v1', accountId, jobId]))
+      .update(JSON.stringify([kind, accountId, jobId]))
       .digest('hex')
       .slice(0, 36)
       .toUpperCase()

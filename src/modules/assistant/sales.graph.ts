@@ -1424,13 +1424,14 @@ export function buildSalesGraph(
         return { reply: deniedReply, unavailable: true };
       }
       // Review ran out, but an earlier draft was only incomplete. Deliver it, marked partial,
-      // unless that would commit an unapproved personal change or business write.
+      // unless a pending change or a required write clarification takes precedence.
       const partial =
         !input.approved &&
         input.partialCandidate &&
         !input.plan?.clarification &&
         !personal?.pendingOperations.length &&
-        !writes?.preview()
+        !writes?.preview() &&
+        !writes?.sourceNeededReply
           ? input.partialCandidate
           : null;
       if (partial)

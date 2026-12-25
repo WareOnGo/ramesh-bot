@@ -33,7 +33,11 @@ import {
   getPersonalDelivery,
   getWriteDelivery,
 } from '../../modules/messaging/delivery-evidence.js';
-import { reminderQuotedMessage, reminderTransportMessageId } from './reminder-quote.js';
+import {
+  reminderQuotedMessage,
+  reminderTransportMessageId,
+  writeTransportMessageId,
+} from './reminder-quote.js';
 import {
   isInvestigationStop,
   renderInvestigationStop,
@@ -997,6 +1001,7 @@ export class DurableMessages {
         this.sentCallbacks.delete(job.id);
         return;
       }
+      let writeMessageId: string | undefined;
       if (job.replyKind === 'business' && !reminder) {
         const evidence = job.businessEvidence
           ? this.cipher.open('business-delivery', job.id, job.businessEvidence)
@@ -1007,6 +1012,14 @@ export class DurableMessages {
           this.options.businessPreflight &&
           evidence &&
           (await this.options.businessPreflight(message, evidence, signal));
+        if (
+          allowed &&
+          getWriteDelivery(evidence)?.history?.activity.some(
+            (entry) =>
+              entry.tool === 'update_crm_requirement' && entry.status === 'awaiting_confirmation',
+          )
+        )
+          writeMessageId = writeTransportMessageId(this.options.accountId ?? 'primary', job.id);
         if (!allowed) {
           this.sentCallbacks.delete(job.id);
           if (signal.aborted) {
@@ -1101,7 +1114,12 @@ export class DurableMessages {
         await session.sendMedia!(job.chatId!, { ...outgoingMedia, caption: reply as string });
       else if (reminderQuote) await session.reply(reminderQuote, reply as string, sendOptions);
       else if (manual) await session.sendText!(job.chatId!, reply as string, sendOptions);
-      else await session.reply(message!, reply as string);
+      else
+        await session.reply(
+          message!,
+          reply as string,
+          writeMessageId ? { messageId: writeMessageId } : undefined,
+        );
       const completed = await this.repository.complete(job, 'SENT', null, reminderMessageId);
       if (completed) this.sentCallbacks.get(job.id)?.run();
       this.sentCallbacks.delete(job.id);

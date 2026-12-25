@@ -19,6 +19,7 @@ import { MessageQueueRepository } from '../infrastructure/database/message-queue
 import { AgentCheckpointRepository } from '../infrastructure/database/agent-checkpoint.repository.js';
 import { DurableMessages } from '../infrastructure/whatsapp/durable-messages.js';
 import { AssistantService } from '../modules/assistant/assistant.service.js';
+import { crmClassifier } from '../infrastructure/openai/crm-decision.js';
 import { OpenAITextModel } from '../infrastructure/openai/text-model.js';
 import { flushTracing, tracedModel } from '../infrastructure/observability/tracing.js';
 import type { TextModel } from '../modules/assistant/assistant.types.js';
@@ -122,6 +123,22 @@ export function createApplication(
             : null;
         })
       : undefined;
+  const usagePolicy = config.assistant?.usagePolicy;
+  if (usagePolicy && usagePolicy.mode !== 'off' && !messagePool)
+    throw new Error('USAGE_DURABLE_DATABASE_REQUIRED');
+  const usageMeter =
+    usagePolicy && usagePolicy.mode !== 'off' && messagePool
+      ? new UsageMeter(
+          new UsageLedgerRepository(messagePool, config.messageDatabase!.accountId, 'production'),
+          {
+            accountId: config.messageDatabase!.accountId,
+            purpose: 'production',
+            policy: usagePolicy,
+            observe: (usage) => logger.info({ usage }, 'Provider usage recorded'),
+          },
+        )
+      : undefined;
+  const assistantConfig = config.assistant ? { ...config.assistant, usageMeter } : undefined;
   // Keep the delivery fence for existing receipts even when new proposals are disabled.
   const writeAccess =
     config.businessReads && messagePool
@@ -147,24 +164,10 @@ export function createApplication(
               writer: access.writes,
             };
           },
+          Date.now,
+          assistantConfig && !overrides.model ? crmClassifier(assistantConfig) : undefined,
         )
       : undefined;
-  const usagePolicy = config.assistant?.usagePolicy;
-  if (usagePolicy && usagePolicy.mode !== 'off' && !messagePool)
-    throw new Error('USAGE_DURABLE_DATABASE_REQUIRED');
-  const usageMeter =
-    usagePolicy && usagePolicy.mode !== 'off' && messagePool
-      ? new UsageMeter(
-          new UsageLedgerRepository(messagePool, config.messageDatabase!.accountId, 'production'),
-          {
-            accountId: config.messageDatabase!.accountId,
-            purpose: 'production',
-            policy: usagePolicy,
-            observe: (usage) => logger.info({ usage }, 'Provider usage recorded'),
-          },
-        )
-      : undefined;
-  const assistantConfig = config.assistant ? { ...config.assistant, usageMeter } : undefined;
   // Billing identity is independent of access to business tools and also applies in groups.
   const usageIdentity =
     usageMeter && messagePool

@@ -27,6 +27,16 @@ import {
   type WriteSourceBinding,
   type WriteSourceBindings,
 } from './write-source-bindings.js';
+import { bindUsageEmployee } from '../usage/usage-scope.js';
+import {
+  crmCard,
+  crmCommand,
+  crmHesitation,
+  agreesWithCrmReply,
+  crmReply,
+  CRM_REASK,
+  type CrmClassifier,
+} from './crm-confirmation.js';
 import { crmNoteResultText } from './crm-note-presentation.js';
 import {
   crmRequirementResultText,
@@ -78,6 +88,9 @@ export const writeDeliverySchema = z
   );
 export type WriteDelivery = z.infer<typeof writeDeliverySchema>;
 export interface BusinessWriteReply {
+  /** An independent question copied verbatim from the current employee reply. */
+  followUp?: string;
+  awaitingConfirmation?: boolean;
   text: string;
   delivery: WriteDelivery;
 }
@@ -205,6 +218,8 @@ function title(name: string) {
   return name.replace(/_/g, ' ');
 }
 function proposalText(operation: WriteOperation) {
+  const card = crmCard(operation);
+  if (card) return card;
   const args = visibleArguments(operation);
   const lines = Object.entries(args).map(
     ([key, value]) => `${title(key)}: ${JSON.stringify(value)}`,
@@ -525,6 +540,7 @@ export class BusinessWriteService {
     private readonly repository: WriteRepositoryPort,
     private readonly resolve: Resolver,
     private readonly now = Date.now,
+    private readonly classifyCrm?: CrmClassifier,
   ) {}
 
   async open(
@@ -577,10 +593,42 @@ export class BusinessWriteService {
     const match = confirmation.exec(source.text.trim());
     const natural = !match ? directRecoveryAction(source.text) : undefined;
     const existing = await this.repository.findByRun(command);
-    if (!match && !natural && (!existing || existing.state === 'DRAFT')) return undefined;
+    let preview: WriteOperation | null = null;
+    let answer: ReturnType<typeof crmReply>;
+    let pendingQuestion: string | undefined;
+    if (!match && !natural && (!existing || existing.state === 'DRAFT')) {
+      if (
+        existing ||
+        source.kind !== 'text' ||
+        trusted.commandMessages?.length !== 1 ||
+        trusted.mediaContext ||
+        trusted.locationMessages?.length
+      )
+        return undefined;
+      const candidate = crmReply(source.text);
+      if (!candidate && !crmHesitation(source.text)) return undefined;
+      preview = await this.repository.findCrmPreview(command);
+      const card = preview && crmCard(preview);
+      if (!preview || !card) return undefined;
+      if (Date.parse(preview.expiresAt) <= this.now()) {
+        if (!candidate) return undefined;
+      } else if (candidate) {
+        bindUsageEmployee(access.actor.employeeId);
+        if (await agreesWithCrmReply(card, candidate, this.classifyCrm, signal)) answer = candidate;
+        else pendingQuestion = candidate.followUp;
+      }
+    }
+    // A crash after the local transition can leave the separate answer unfinished.
+    // The durable run already identifies the operation. Never approve it a second time.
+    if (!match && existing && existing.proposalRunId !== command.runId && crmCard(existing))
+      answer = crmReply(source.text);
     // Cancelling a local journal entry must remain available after remote write access changes.
     // Only generic cancellation text can use this path; redisclosure and dispatch still discover tools.
-    const localCancellation = match?.[1]?.toLowerCase() === 'cancel' || natural === 'cancel';
+    const localCancellation =
+      match?.[1]?.toLowerCase() === 'cancel' ||
+      natural === 'cancel' ||
+      answer?.action === 'cancel' ||
+      (!match && existing?.state === 'CANCELLED');
     const definitions = localCancellation
       ? []
       : (await access.writer.describe(signal)).tools.filter(contextWriteDescriptor);
@@ -611,8 +659,12 @@ export class BusinessWriteService {
             writeContract(definition)?.auditHistory === 'actor_scoped',
         );
       }
+      const completed =
+        operations[0]?.state === 'SUCCEEDED' || operations[0]?.state === 'CANCELLED';
+      const calculation = completed && answer?.calculation;
       return {
-        text,
+        text: calculation ? [text, calculation].join('\n\n') : text,
+        ...(completed && !calculation && answer?.followUp ? { followUp: answer.followUp } : {}),
         delivery: {
           ...receipt(
             access.actor,
@@ -626,10 +678,19 @@ export class BusinessWriteService {
         },
       };
     };
+    if (preview && Date.parse(preview.expiresAt) <= this.now())
+      return reply('That proposal has expired. Please ask me to prepare a fresh one.');
+    if (preview && !answer)
+      return {
+        ...reply(CRM_REASK, [preview]),
+        awaitingConfirmation: true,
+        ...(pendingQuestion ? { followUp: pendingQuestion } : {}),
+      };
     if (!match && existing) {
       const tool = definitions.find((item) => item.name === existing.payload.toolName);
       if (
-        existing.payload.executionMode === 'direct_request' &&
+        (existing.payload.executionMode === 'direct_request' ||
+          (crmCard(existing) && existing.state === 'APPROVED' && !existing.dispatchAttempts)) &&
         ((existing.approvalRunId === command.runId &&
           existing.approvalSourceMessageId === command.sourceMessageId) ||
           natural === 'retry') &&
@@ -651,7 +712,7 @@ export class BusinessWriteService {
       }
       return reply(recoverableText(existing, definitions, this.now()), [existing]);
     }
-    const action = natural ?? match![1]!.toLowerCase();
+    const action = answer?.action ?? natural ?? match![1]!.toLowerCase();
     const code = match?.[2]?.toUpperCase();
     if (source.kind !== 'text')
       return reply('Please type the recovery or confirmation request directly in this chat.');
@@ -662,9 +723,11 @@ export class BusinessWriteService {
       );
     let operation: WriteOperation | null;
     try {
-      operation = natural
-        ? await this.repository.findDirectRecovery(command)
-        : await this.repository.findByCode(access.actor, code!, command);
+      operation =
+        preview ??
+        (natural
+          ? await this.repository.findDirectRecovery(command)
+          : await this.repository.findByCode(access.actor, code!, command));
     } catch (error) {
       if (!(error instanceof WriteStorageError)) throw error;
       return reply(
@@ -720,7 +783,7 @@ export class BusinessWriteService {
           command,
           operation.operationId,
           operation.version,
-          code!,
+          code,
         );
       if (complete.has(operation.state))
         return reply(recoverableText(operation, definitions, this.now()), [operation]);
@@ -742,10 +805,22 @@ export class BusinessWriteService {
       );
     } catch (error) {
       signal.throwIfAborted();
-      operation =
-        (await this.repository.receiptLookup(access.actor, operation.operationId)) ?? operation;
+      const recorded = await this.repository.receiptLookup(access.actor, operation.operationId);
+      // A lost response can follow a successful journal transition. Preserve the
+      // recorded outcome or its original retry reference without starting over.
+      if (
+        preview &&
+        recorded &&
+        (recorded.approvalRunId === command.runId ||
+          recorded.state === 'CANCELLED' ||
+          recorded.state === 'EXPIRED')
+      )
+        return reply(recoverableText(recorded, definitions, this.now()), [recorded]);
+      operation = recorded ?? operation;
       return reply(
-        `I could not complete that command (${publicFailure(error)}). No new operation was created. If an earlier attempt is uncertain, use the same retry code.`,
+        preview
+          ? 'I couldn’t verify that edit. Please check the deal before trying again.'
+          : `I could not complete that command (${publicFailure(error)}). No new operation was created. If an earlier attempt is uncertain, use the same retry code.`,
         operation ? [operation] : [],
       );
     }
@@ -986,11 +1061,11 @@ export class BusinessWriteRun {
   get executionStarted() {
     return this.finalizationStarted && this.pendingExecutionMode === 'direct_request';
   }
-  /** Never infer non-submission from an interrupted or uncertain commit. */
-  /** A requested write could not read its source message; the user should forward or paste it. */
+  /** Ask for a missing source message or a fresh edit request. */
   get sourceNeededReply(): string | undefined {
     return !this.staged ? this.sourceProblem : undefined;
   }
+  /** Never infer non-submission from an interrupted or uncertain commit. */
   get unsubmittedReply(): string | undefined {
     const operation = this.staged;
     if (
@@ -1200,6 +1275,18 @@ export class BusinessWriteRun {
       delete args._source_binding_id;
       args = normalizeMailDraftArguments(tool, args);
       const source = await this.repository.authorizeSource(this.command);
+      // recover() handles replies to live deal previews. A late "yeah" cannot
+      // supply a new edit by recycling a previous request from chat history.
+      if (
+        name === 'update_crm_requirement' &&
+        source.kind === 'text' &&
+        this.trusted.commandMessages?.length === 1 &&
+        crmCommand(source.text)
+      ) {
+        this.sourceProblem =
+          'I haven’t saved a deal change. Which change would you like me to prepare?';
+        return { ok: false, code: 'WRITE_FRESH_EDIT_REQUIRED', message: this.sourceProblem };
+      }
       if (contract.sourceTextArgument) {
         const properties = tool.inputSchema.properties as Record<string, Record<string, unknown>>;
         sourceLimit =
