@@ -1,7 +1,12 @@
 /** Application-owned coverage of accepted pages. Original source evidence stays intact. */
 import type { ToolEvidence } from './tool-evidence.js';
 
-const searches = new Set(['search_crm_leads', 'search_warehouses']);
+// Identity for accepted pages only. Discovery and permission checks stay in MCP.
+export function pageRecordKey(tool: string) {
+  if (tool === 'search_audit_events') return 'event_id';
+  if (tool === 'search_crm_leads' || tool === 'search_warehouses') return 'id';
+  return undefined;
+}
 const queryFields = (args: Record<string, unknown>) =>
   Object.fromEntries(
     Object.entries(args)
@@ -35,7 +40,8 @@ function traversals(evidence: readonly ToolEvidence[]) {
     }
   >();
   for (const page of evidence) {
-    if (!searches.has(page.tool) || !Array.isArray(page.result.data.items)) continue;
+    const recordKey = pageRecordKey(page.tool);
+    if (!recordKey || !Array.isArray(page.result.data.items)) continue;
     const fingerprint = key(page.tool, page.arguments);
     let group = groups.get(fingerprint);
     if (!group) {
@@ -68,7 +74,7 @@ function traversals(evidence: readonly ToolEvidence[]) {
     group.inputs.add(cursor);
     group.summary.pages++;
     for (const item of page.result.data.items) {
-      const id = JSON.stringify(item.id);
+      const id = JSON.stringify(item[recordKey]);
       if (group.ids.has(id)) group.summary.duplicate_records++;
       else group.ids.add(id);
     }
@@ -108,7 +114,7 @@ export function cyclicCursor(
   tool: string,
   args: Record<string, unknown>,
 ) {
-  if (!searches.has(tool) || typeof args.cursor !== 'string') return false;
+  if (!pageRecordKey(tool) || typeof args.cursor !== 'string') return false;
   const group = traversals(evidence).get(key(tool, args));
   return !!group?.cycle && group.inputs.has(args.cursor);
 }

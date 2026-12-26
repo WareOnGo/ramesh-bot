@@ -354,3 +354,46 @@ test('a duplicate superseded search page cannot re-enter fresh evidence through 
   assert.equal((result.pagination as any[])[0].status, 'exhausted');
   assert.doesNotMatch(JSON.stringify(result), /"rent":20|"stale"/);
 });
+
+test('audit recall follows linked event pages and counts repeated warehouse IDs as separate events', () => {
+  const args = { warehouse_id: 42, period: 'last_7_days' };
+  const page = (id: string, ids: string[], cursor?: string, nextCursor: string | null = null) =>
+    evidence(
+      id,
+      'search_audit_events',
+      { ...args, ...(cursor && { cursor }) },
+      {
+        items: ids.map((event_id) => ({ event_id, warehouse_ids: [42] })),
+        nextCursor,
+      },
+    );
+  const first = page('first', ['a', 'b'], undefined, 'after-b');
+  const second = page('second', ['b', 'c'], 'after-b', 'after-c');
+  const other = page('other', ['d']);
+  other.arguments.warehouse_id = 43;
+  const state = currentRecall(recalled([first]), [first], [first, second, other])!;
+  assert.deepEqual(state.pagination, [
+    {
+      tool: 'search_audit_events',
+      query: args,
+      pages: 2,
+      unique_records: 3,
+      duplicate_records: 1,
+      status: 'more_available',
+      cross_request_snapshot: false,
+    },
+  ]);
+  assert.deepEqual((state.continuations as { arguments: unknown }[])[0]?.arguments, {
+    ...args,
+    cursor: 'after-c',
+  });
+  assert.deepEqual((state.source_record_checks as unknown[])[0], {
+    evidence_id: 'first',
+    same_records: true,
+    same_order: true,
+  });
+  const end = page('last', ['d'], 'after-c');
+  const finished = currentRecall(recalled([first]), [first], [first, second, end])!;
+  assert.deepEqual(finished.continuations, []);
+  assert.equal((finished.pagination as { status: string }[])[0]?.status, 'exhausted');
+});

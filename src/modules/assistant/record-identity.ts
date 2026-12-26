@@ -2,6 +2,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { ContextEvidence, ContextReadTool } from '../context-engine/context.types.js';
+import { pageRecordKey } from './pagination.js';
 import type { ToolEvidence } from './tool-evidence.js';
 
 /** Native CRM rows from accepted source evidence, never a guess based on ID syntax. */
@@ -51,15 +52,16 @@ export const recordIdentitySchema = z
 
 export function recordIdentity(tool: ContextReadTool, evidence: ContextEvidence) {
   let rows: unknown;
-  if (['search_crm_leads', 'search_warehouses', 'search_knowledge'].includes(tool))
-    rows = evidence.data.items;
+  const recordKey = pageRecordKey(tool);
+  if (recordKey || tool === 'search_knowledge') rows = evidence.data.items;
   else if (['read_crm_lead', 'read_warehouse', 'read_knowledge'].includes(tool))
     rows = [evidence.data];
   else return undefined;
   if (!Array.isArray(rows) || rows.length > 1000) return undefined;
   const ids: string[] = [];
   for (const row of rows) {
-    const id = row && typeof row === 'object' && !Array.isArray(row) ? row.id : undefined;
+    const id =
+      row && typeof row === 'object' && !Array.isArray(row) ? row[recordKey ?? 'id'] : undefined;
     if (
       !(typeof id === 'string' && id.length > 0) &&
       !(typeof id === 'number' && Number.isSafeInteger(id))

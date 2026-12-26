@@ -1,6 +1,6 @@
 /** Rebind recalled context to currently accepted evidence without reviving retired source facts. */
 import { canonicalJson } from '../context-engine/read-contract.js';
-import { paginationContinuations, paginationCoverage } from './pagination.js';
+import { pageRecordKey, paginationContinuations, paginationCoverage } from './pagination.js';
 import { recordIdentity } from './record-identity.js';
 import { toolEvidenceFingerprint, type ToolEvidence } from './tool-evidence.js';
 import { recallEvidenceView } from './recall-payload.js';
@@ -12,7 +12,7 @@ const object = (value: unknown): Record<string, unknown> | undefined =>
     : undefined;
 const queryKey = (entry: ToolEvidence) => `${entry.tool}:${canonicalJson(entry.arguments)}`;
 const pageKey = (entry: ToolEvidence) =>
-  ['search_crm_leads', 'search_warehouses'].includes(entry.tool)
+  pageRecordKey(entry.tool)
     ? `${entry.tool}:${canonicalJson(Object.fromEntries(Object.entries(entry.arguments).filter(([key]) => !['cursor', 'limit', 'response_format'].includes(key))))}`
     : undefined;
 const count = (value: unknown): number | undefined =>
